@@ -25,6 +25,7 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/gemini/vertex"
 	"github.com/looplj/axonhub/llm/transformer/openai/codex"
 	"github.com/looplj/axonhub/llm/transformer/openai/copilot"
+	openairt "github.com/looplj/axonhub/llm/transformer/openai/realtime"
 	"github.com/looplj/axonhub/llm/transformer/xai/subscription"
 )
 
@@ -379,6 +380,19 @@ func fetchModelsInputMatchesChannel(input FetchModelsInput, ch *ent.Channel) boo
 		strings.TrimRight(input.BaseURL, "/") == strings.TrimRight(ch.BaseURL, "/")
 }
 
+// 仅显式保存的 OpenAI Realtime 地址可授权复用密钥，连接默认值不参与匹配。
+func fetchModelsInputMatchesOpenAIRealtime(input FetchModelsInput, ch *ent.Channel) bool {
+	if ch == nil || ch.Type != channel.TypeOpenai || input.ChannelType != ch.Type.String() || ch.Settings == nil {
+		return false
+	}
+	cfg := ch.Settings.Realtime
+	if cfg == nil || !cfg.Enabled || cfg.BaseURL == "" || ValidateChannelRealtime(ch.Type, cfg) != nil {
+		return false
+	}
+	base, err := openairt.ModelsBaseURL(cfg.BaseURL, cfg.Path)
+	return err == nil && input.BaseURL == base
+}
+
 type modelFetchMode int
 
 const (
@@ -504,10 +518,14 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 
 		if apiKey == "" {
 			storedAPIKey := firstStoredModelFetchAPIKey(ch)
+			matchesChannel := fetchModelsInputMatchesChannel(input, ch)
 			// A stored credential is bound to the endpoint it was configured
 			// for: never forward it to a changed channel type or base URL. The
 			// caller can still discover the new endpoint by supplying its key.
-			if !fetchModelsInputMatchesChannel(input, ch) && channelHasStoredCredentials(ch) {
+			// Two cases may still reuse the stored key: a keyless channel has no
+			// credential to leak, and an OpenAI realtime base URL belongs to the
+			// channel's own settings.
+			if !matchesChannel && !fetchModelsInputMatchesOpenAIRealtime(input, ch) && channelHasStoredCredentials(ch) {
 				return &FetchModelsResult{
 					Models: []ModelIdentify{},
 					Error:  lo.ToPtr("cannot reuse the stored API key for a changed channel type or base URL"),
@@ -517,7 +535,7 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			apiKey = storedAPIKey
 			// A keyless channel has no stored credential to protect, so its new
 			// endpoint is still fetched — unauthenticated — instead of failing.
-			if fetchModelsInputMatchesChannel(input, ch) || input.BaseURL == "" {
+			if matchesChannel || input.BaseURL == "" {
 				input.BaseURL = ch.BaseURL
 			}
 			if input.ChannelType == "" {
