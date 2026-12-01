@@ -521,6 +521,34 @@ function getThirdPartySubmitCredentials<T extends { apiKey?: string | null; apiK
   return thirdPartyCredentials as T;
 }
 
+// Form defaults initialize `credentials.gcp` with blank strings for every channel
+// type. Non-GCP channels omit an empty/whitespace-only `gcp` object on submit so
+// the backend never treats it as a configured credential, while `anthropic_gcp`
+// and non-empty/partial GCP values are preserved without mutating form state.
+function normalizeSubmitCredentials<
+  T extends
+    | {
+        gcp?: {
+          region?: string | null;
+          projectID?: string | null;
+          jsonData?: string | null;
+        } | null;
+      }
+    | null
+    | undefined,
+>(credentials: T, channelType?: ChannelType | string | null): T {
+  if (!credentials || channelType === 'anthropic_gcp') return credentials;
+  if (!('gcp' in credentials)) return credentials;
+
+  const gcp = credentials.gcp;
+  const hasGcpValue =
+    !!gcp && [gcp.region, gcp.projectID, gcp.jsonData].some((value) => typeof value === 'string' && value.trim().length > 0);
+  if (hasGcpValue) return credentials;
+
+  const { gcp: _emptyGcp, ...normalizedCredentials } = credentials;
+  return normalizedCredentials as T;
+}
+
 // An unsaved change of authentication mode must use that mode’s credential.
 function getFetchModelsApiKey(input: {
   type?: string | null;
@@ -1828,7 +1856,7 @@ export function ChannelsActionDialog({
       // runtime and would not resolve to a project/region pair. Both Vertex lists are
       // submitted together so editing an API key never drops the service accounts.
       // Ordinary channels keep their flat apiKeys and never carry the Vertex fields.
-      const submittedCredentials = valuesForSubmit.credentials;
+      const submittedCredentials = normalizeSubmitCredentials(valuesForSubmit.credentials, valuesForSubmit.type ?? currentRow?.type);
       const vertexApiKeys = submittedCredentials?.vertexApiKeys;
       const vertexServiceAccounts = submittedCredentials?.vertexServiceAccounts;
       const credentials =
@@ -1973,13 +2001,11 @@ export function ChannelsActionDialog({
         const hasApiKeys = apiKeys.length > 0 && apiKeys.some((k) => k.trim() !== '');
         const hasOauths = (values.credentials?.oauths?.length ?? 0) > 0;
         const hasManagementApiKey = (values.credentials?.managementApiKey || '').trim().length > 0;
-        const hasGcpCredentials =
-          values.credentials?.gcp?.region &&
-          values.credentials.gcp.region.trim() !== '' &&
-          values.credentials?.gcp?.projectID &&
-          values.credentials.gcp.projectID.trim() !== '' &&
-          values.credentials?.gcp?.jsonData &&
-          values.credentials.gcp.jsonData.trim() !== '';
+        const hasGcpCredentials = [
+          values.credentials?.gcp?.region,
+          values.credentials?.gcp?.projectID,
+          values.credentials?.gcp?.jsonData,
+        ].some((value) => typeof value === 'string' && value.trim().length > 0);
         const hasVertexApiKeys =
           values.credentials?.vertexApiKeys && values.credentials.vertexApiKeys.some((binding) => binding.apiKey.trim() !== '');
         const hasVertexServiceAccounts =

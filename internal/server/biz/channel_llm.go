@@ -173,11 +173,18 @@ func buildChannel(c *ent.Channel, httpClient *httpclient.HttpClient) *Channel {
 // It must not be confused with a channel that authenticates another way: an
 // OAuth-only Codex, Claude Code or Copilot channel also has no selectable API
 // key, but sending that request without Authorization would silently drop the
-// account's credentials. Callers therefore treat only a completely empty
-// credential set as keyless and fail closed for everything else.
+// account's credentials. That includes partially written OAuth objects, which
+// IsOAuth rejects because it only accepts a usable access token. Callers
+// therefore treat only a completely empty credential set as keyless and fail
+// closed for everything else.
 func isKeylessChannel(ch *Channel) bool {
 	c := &ch.Credentials
-	if ch.apiKeyOverride != "" || c.IsOAuth() {
+	// Any stored OAuth object disqualifies the channel, not only the ones
+	// IsOAuth accepts. IsOAuth requires a usable access token, so a partially
+	// written object left behind by an interrupted exchange (refresh token or
+	// id token only) would otherwise fall through and make the request
+	// anonymous, silently dropping the account credentials.
+	if ch.apiKeyOverride != "" || c.IsOAuth() || c.OAuth != nil || len(c.OAuths) > 0 {
 		return false
 	}
 
@@ -189,7 +196,22 @@ func isKeylessChannel(ch *Channel) bool {
 	// account, Azure, and Vertex project keys. Their outbounds read these
 	// fields directly, so the channel is not keyless in the "send nothing"
 	// sense.
-	return c.GCP == nil && c.Azure == nil
+	if c.GCP != nil && !isEmptyGCPCredential(c.GCP) {
+		return false
+	}
+
+	return c.Azure == nil
+}
+
+// isEmptyGCPCredential reports whether a GCP credential carries no data at all.
+// The channel form persists {region:"",projectID:"",jsonData:""} for ordinary
+// channels, so a non-nil but blank object must not be mistaken for a GCP
+// credential. Any non-blank field keeps the credential, so a partially filled
+// configuration still fails closed instead of silently sending no auth.
+func isEmptyGCPCredential(credential *objects.GCPCredential) bool {
+	return strings.TrimSpace(credential.Region) == "" &&
+		strings.TrimSpace(credential.ProjectID) == "" &&
+		strings.TrimSpace(credential.JSONData) == ""
 }
 
 // getAPIKeyProvider returns an APIKeyProvider based on the channel.
