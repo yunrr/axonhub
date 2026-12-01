@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.jev-guard",
   "name": "Jev 请求审查",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "在请求进入上游模型之前，用 Jev 判断一组可配置的分类。任一分类达到拦截阈值时返回 403，并写入拦截记录。低于阈值的请求继续，不落库。",
   "axonhubVersion": "^1.0.0",
   "pluginApiVersion": 1,
@@ -34,22 +34,33 @@
   "configSchema": {
     "type": "object",
     "properties": {
+      "protocol": {
+        "type": "string",
+        "title": "判定后端",
+        "description": "systemone 直连 TypeSafe 的 System One 接口。typesafe/bridge 走 typesafe-jev-bridge，用 [questions] 标记把问题定义放进消息里，适合经 New API 这类只转发 OpenAI 格式的网关访问 Jev。openai/chat_completions 使用任意 OpenAI 兼容接口，由模型自己给出 JSON 分数。后两种都需要另外填写端点和模型。",
+        "enum": [
+          "systemone",
+          "typesafe/bridge",
+          "openai/chat_completions"
+        ],
+        "default": "systemone"
+      },
       "endpoint": {
         "type": "string",
         "title": "端点",
-        "description": "System One 接口的完整 https 地址。留空使用 https://api.typesafe.ai/v1/systemone。指向其他主机时，需在启用或升级时同时授予对应的出站规则。",
+        "description": "判定接口的完整 https 地址。System One 留空使用 https://api.typesafe.ai/v1/systemone，且不要填 .../chat/completions 这类地址；选择 typesafe/bridge 或 chat completions 时必须填到 /v1/chat/completions 这一步，不能沿用默认值。地址必须与「判定后端」匹配，否则请求会先在本地被拦下。指向其他主机时，需在启用或升级时同时授予对应的出站规则。",
         "default": "https://api.typesafe.ai/v1/systemone"
       },
       "apiKey": {
         "type": "string",
         "format": "secret",
         "title": "TypeSafe API Key",
-        "description": "console.typesafe.ai 的 Key。启用前必须填写。只保存在这台 AxonHub 上，调用时作为 Bearer 发给 api.typesafe.ai。"
+        "description": "判定的凭证。System One 填 console.typesafe.ai 的 Key；typesafe/bridge 填网关的令牌，由桥接换成上游 Key；chat completions 填该服务的 Key。启用前必须填写，只保存在这台 AxonHub 上，调用时作为 Bearer 发出。"
       },
       "model": {
         "type": "string",
-        "title": "Jev 模型",
-        "description": "System One 模型名。留空或未保存时使用 jev-latest。",
+        "title": "判定模型",
+        "description": "System One 模型名，留空或未保存时使用 jev-latest。选择 typesafe/bridge 时填网关上的渠道模型名（例如 typesafe/jev-latest）；选择 chat completions 时填该服务上的对话模型名。后两种不能用 jev-latest。",
         "default": "jev-latest"
       },
       "blockThreshold": {

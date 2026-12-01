@@ -137,6 +137,18 @@ button:disabled {
   font-size: 13px;
 }
 
+.detail {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--muted, #eceff3);
+  color: var(--muted-foreground, #5e6772);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;

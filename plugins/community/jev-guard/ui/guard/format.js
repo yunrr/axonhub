@@ -1,12 +1,20 @@
 const copy = {
   en: {
     title: "Jev Guard",
-    summary: (threshold, count, fail, keyMissing) => {
+    summary: (threshold, count, fail, keyMissing, protocol) => {
       const parts = [`Block at ${threshold}`, `${count} categories`, fail];
       if (keyMissing) {
         parts.push("API key not saved");
       }
+      if (protocol) {
+        parts.unshift(protocol);
+      }
       return parts.join(" · ");
+    },
+    protocols: {
+      systemone: "System One",
+      "typesafe/bridge": "Jev Bridge",
+      "openai/chat_completions": "Chat Completions",
     },
     empty: "No blocked requests yet.",
     refresh: "Refresh",
@@ -22,12 +30,20 @@ const copy = {
   },
   zh: {
     title: "请求审查",
-    summary: (threshold, count, fail, keyMissing) => {
+    summary: (threshold, count, fail, keyMissing, protocol) => {
       const parts = [`拦截 ≥ ${threshold}`, `${count} 个分类`, fail];
       if (keyMissing) {
         parts.push("API Key 未保存");
       }
+      if (protocol) {
+        parts.unshift(protocol);
+      }
       return parts.join(" · ");
+    },
+    protocols: {
+      systemone: "System One",
+      "typesafe/bridge": "Jev 桥接 / New API",
+      "openai/chat_completions": "OpenAI 兼容 Chat Completions",
     },
     empty: "还没有拦截记录。",
     refresh: "刷新",
@@ -53,6 +69,12 @@ const reasons = {
     hate: "harassment or hate",
     missing_api_key: "API key missing",
     invalid_endpoint: "Endpoint is not a usable https URL",
+    endpoint_required: "Endpoint is not configured for chat completions",
+    protocol_mismatch: "Endpoint is a chat completions URL but the backend is System One",
+    protocol_mismatch_hint: "Switch the backend to openai/chat_completions, or point the endpoint at a System One service.",
+    model_required: "Model is not configured for chat completions",
+    too_many_categories: "More categories than the bridge accepts (max 20)",
+    bad_reply: "Jev response had no usable scores",
     fetch_failed: "Jev request failed",
     bad_json: "Jev response was not JSON",
     missing_answers: "Jev response had no answers",
@@ -73,6 +95,12 @@ const reasons = {
     "harassment or hate": "仇恨骚扰",
     missing_api_key: "未保存 API Key",
     invalid_endpoint: "端点不是可用的 https 地址",
+    endpoint_required: "未配置 Chat Completions 端点",
+    protocol_mismatch: "端点是 chat completions 地址，但判定后端仍是 System One",
+    protocol_mismatch_hint: "把「判定后端」改成 openai/chat_completions，或把端点指向 System One 服务。",
+    model_required: "未配置 Chat Completions 模型",
+    too_many_categories: "分类数量超过桥接上限（最多 20）",
+    bad_reply: "Jev 响应里没有可用的分数",
     fetch_failed: "Jev 请求失败",
     bad_json: "Jev 响应不是 JSON",
     missing_answers: "Jev 响应缺少答案",
@@ -104,10 +132,16 @@ export function reasonText(reason, locale) {
   return reason || "";
 }
 
+export function protocolName(config) {
+  const src = config || {};
+  return src.protocol === "openai/chat_completions" ? "openai/chat_completions" : "systemone";
+}
+
 export function viewPolicy(config) {
   const src = config || {};
   const labels = categoryLabels(src.categories);
   return {
+    protocol: protocolName(src),
     block: numberOr(src.blockThreshold, 0.7),
     labels,
     failClosed: src.failClosed === true,

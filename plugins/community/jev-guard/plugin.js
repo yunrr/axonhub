@@ -1,15 +1,22 @@
 import {
   MAX_TEXT,
+  PROTOCOL_BRIDGE,
+  PROTOCOL_OPENAI,
   anyCheck,
   apiKeyOf,
   billableText,
   blockMessage,
+  buildBridgeRequest,
+  buildOpenAIRequest,
   buildRequest,
   decide,
+  errorDetail,
   excerptOf,
   extractText,
   fitText,
+  readBridgeJudgment,
   readJudgment,
+  readOpenAIJudgment,
   readPolicy,
 } from "./lib/screen.js";
 
@@ -47,7 +54,17 @@ async function judge(req, ctx, policy) {
     return pass();
   }
   if (!policy.endpointValid) {
-    return unavailable(policy, "invalid_endpoint");
+    return unavailable(policy, policy.endpointReason || "invalid_endpoint");
+  }
+  // A chat endpoint has no default model, and sending the System One name would only
+  // produce a 404 that reads like a network failure.
+  if (!policy.modelValid) {
+    return unavailable(policy, "model_required");
+  }
+  // The bridge answers one question per category and refuses more than 20. Failing here
+  // keeps a 21st category from turning every request into an opaque 400.
+  if (policy.bridgeOverflow) {
+    return unavailable(policy, "too_many_categories");
   }
   const key = apiKeyOf(ctx && ctx.config);
   if (key === "") {
@@ -62,14 +79,17 @@ async function judge(req, ctx, policy) {
         Authorization: "Bearer " + key,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(buildRequest(policy.model, text, policy)),
+      body: JSON.stringify(requestBody(policy, text)),
     });
   } catch (err) {
     return unavailable(policy, "fetch_failed");
   }
   const status = response && typeof response.status === "number" ? response.status : 0;
   if (status < 200 || status >= 300) {
-    return unavailable(policy, "http_" + status);
+    // A rejected request is almost always a configuration problem (wrong endpoint,
+    // model, or a field the server refuses). Keeping the body is what makes that
+    // diagnosable from the block log instead of guessing.
+    return unavailable(policy, "http_" + status, errorDetail(response && response.body));
   }
   let payload;
   try {
@@ -77,7 +97,7 @@ async function judge(req, ctx, policy) {
   } catch (err) {
     return unavailable(policy, "bad_json");
   }
-  const judgment = readJudgment(payload, policy);
+  const judgment = readJudgmentOf(payload, policy);
   if (!judgment.ok) {
     return unavailable(policy, judgment.error);
   }
@@ -92,9 +112,31 @@ async function judge(req, ctx, policy) {
   };
 }
 
+// Both backends share the fetch, status, JSON, decision and logging path. Only the
+// wire shape of the request and the shape of the scores differ.
+function requestBody(policy, text) {
+  if (policy.protocol === PROTOCOL_OPENAI) {
+    return buildOpenAIRequest(policy.model, text, policy);
+  }
+  if (policy.protocol === PROTOCOL_BRIDGE) {
+    return buildBridgeRequest(policy.model, text, policy);
+  }
+  return buildRequest(policy.model, text, policy);
+}
+
+function readJudgmentOf(payload, policy) {
+  if (policy.protocol === PROTOCOL_OPENAI) {
+    return readOpenAIJudgment(payload, policy);
+  }
+  if (policy.protocol === PROTOCOL_BRIDGE) {
+    return readBridgeJudgment(payload, policy);
+  }
+  return readJudgment(payload, policy);
+}
+
 function apply(ctx, policy, outcome) {
   if (outcome.action === "pass" && outcome.failure) {
-    warnOnce(ctx, outcome.reason);
+    warnOnce(ctx, outcome.reason, outcome.detail);
     return;
   }
   if (outcome.action !== "block") {
@@ -132,6 +174,11 @@ function record(ctx, policy, outcome, seq) {
   if (excerpt !== "") {
     body.excerpt = excerpt;
   }
+  // The upstream error is stored regardless of storeExcerpt: it is the operator's own
+  // endpoint talking, not the caller's content, and without it a failed check is opaque.
+  if (typeof outcome.detail === "string" && outcome.detail !== "") {
+    body.detail = outcome.detail;
+  }
   return body;
 }
 
@@ -167,28 +214,57 @@ function recordKey(seq) {
   return "d." + body;
 }
 
-function warnOnce(ctx, reason) {
+function warnOnce(ctx, reason, detail) {
   if (skipped[reason]) {
     return;
   }
   skipped[reason] = true;
-  ctx.log.warn("safety check skipped", { reason: reason });
+  const fields = { reason: reason };
+  if (typeof detail === "string" && detail !== "") {
+    fields.detail = detail;
+  }
+  ctx.log.warn("safety check skipped", fields);
 }
 
 function fields(outcome) {
-  return {
+  const fields = {
     reason: outcome.reason || "",
     probability: outcome.probability,
   };
+  if (typeof outcome.detail === "string" && outcome.detail !== "") {
+    fields.detail = outcome.detail;
+  }
+  // Operator-facing only. The 403 body stays generic on purpose: the caller may be an
+  // end user and the fix ("switch the backend") is none of their business.
+  const hint = HINTS[outcome.reason];
+  if (hint) {
+    fields.hint = hint;
+  }
+  return fields;
 }
+
+const HINTS = {
+  protocol_mismatch: "endpoint is a chat completions URL but the backend is systemone; switch the backend or the endpoint",
+  endpoint_required: "chat completions and the bridge need an explicit https endpoint",
+  model_required: "chat completions and the bridge need the model name used by that service",
+  too_many_categories: "the bridge answers at most 20 questions; trim the categories",
+};
 
 function pass() {
   return { action: "pass", reason: "", probability: null, scores: [], text: "", failure: false };
 }
 
-function unavailable(policy, reason) {
-  if (policy.failClosed) {
-    return { action: "block", reason: reason, probability: null, scores: [], text: "", failure: true };
+function unavailable(policy, reason, detail) {
+  const outcome = {
+    action: policy.failClosed ? "block" : "pass",
+    reason: reason,
+    probability: null,
+    scores: [],
+    text: "",
+    failure: true,
+  };
+  if (typeof detail === "string" && detail !== "") {
+    outcome.detail = detail;
   }
-  return { action: "pass", reason: reason, probability: null, scores: [], text: "", failure: true };
+  return outcome;
 }

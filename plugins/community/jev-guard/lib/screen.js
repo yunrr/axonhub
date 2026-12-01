@@ -1,7 +1,27 @@
 // Pure Jev screening helpers. plugin.js supplies ctx.fetch and the reject decision.
 
 export const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
+export const DEFAULT_MODEL = "jev-latest";
 export const MAX_TEXT = 8000;
+
+// The backends this plugin speaks. System One is the default so an upgrade never
+// changes what an existing install sends.
+export const PROTOCOL_SYSTEMONE = "systemone";
+export const PROTOCOL_OPENAI = "openai/chat_completions";
+// An OpenAI chat endpoint that understands the [questions] marker and answers with one
+// TypeSafe probability per question: the typesafe-jev-bridge, possibly behind a gateway
+// such as New API. It is a third wire shape rather than a variant of plain chat
+// completions, because a plain chat server cannot return a probability per category.
+export const PROTOCOL_BRIDGE = "typesafe/bridge";
+
+// The bridge refuses a call with more than 20 questions, so a 21st category would turn
+// every request into an opaque 400. The policy reports it before anything is sent.
+export const MAX_BRIDGE_QUESTIONS = 20;
+
+// The fence the bridge looks for. It sits in ordinary message text because a gateway
+// that parses the body as OpenAI drops unknown top-level fields.
+export const QUESTIONS_OPEN = "[questions]";
+export const QUESTIONS_CLOSE = "[/questions]";
 
 const MAX_CATEGORIES = 32;
 const MAX_LABEL = 80;
@@ -27,13 +47,24 @@ export const OMITTED_MARKER = "[earlier messages omitted]";
 
 export function readPolicy(config) {
   const src = config && typeof config === "object" ? config : {};
-  const endpoint = endpointOf(src.endpoint);
+  const protocol = protocolOf(src.protocol);
+  // Both chat-shaped backends need an explicit endpoint and model name; only System One
+  // has a public default for each.
+  const chatShaped = protocol === PROTOCOL_OPENAI || protocol === PROTOCOL_BRIDGE;
+  const endpoint = chatShaped ? chatEndpoint(src.endpoint) : systemOneEndpoint(src.endpoint);
+  const categories = categoriesFrom(src.categories);
   return {
-    endpoint: endpoint === "" ? DEFAULT_ENDPOINT : endpoint,
-    endpointValid: endpoint !== "",
-    model: textOr(src.model, "jev-latest"),
+    protocol: protocol,
+    endpoint: endpoint.endpoint,
+    endpointValid: endpoint.reason === "",
+    endpointReason: endpoint.reason,
+    model: textOr(src.model, DEFAULT_MODEL),
+    modelValid: chatShaped ? modelIsSet(src.model) : true,
     blockThreshold: unit(src.blockThreshold, 0.7),
-    categories: categoriesFrom(src.categories),
+    categories: categories,
+    // Only the bridge caps the question count. System One has its own limit and a chat
+    // model is asked in prose, where an extra category costs nothing.
+    bridgeOverflow: protocol === PROTOCOL_BRIDGE && categories.length > MAX_BRIDGE_QUESTIONS,
     failClosed: flag(src.failClosed, true),
     storeExcerpt: flag(src.storeExcerpt, true),
     keep: whole(src.keep, 20, 1, 40),
@@ -86,22 +117,85 @@ function clip(value, max) {
   return value.slice(0, max - 1) + "…";
 }
 
+// A stored value the user never touched must not silently pick a backend.
+// Anything outside the three known names reads as System One, the older behavior.
+function protocolOf(value) {
+  if (value === PROTOCOL_OPENAI) {
+    return PROTOCOL_OPENAI;
+  }
+  if (value === PROTOCOL_BRIDGE) {
+    return PROTOCOL_BRIDGE;
+  }
+  return PROTOCOL_SYSTEMONE;
+}
+
+// System One has a public default. An unusable value still reports a string so the
+// policy shape stays stable; the reason alone stops the request from being sent.
+function systemOneEndpoint(value) {
+  const url = httpsUrl(value);
+  if (url === "") {
+    return { endpoint: DEFAULT_ENDPOINT, reason: "" };
+  }
+  if (url === null) {
+    return { endpoint: DEFAULT_ENDPOINT, reason: "invalid_endpoint" };
+  }
+  // Pointing System One at a chat completions path is the most common misconfiguration:
+  // the URL looks right, but the body carries "questions" instead of "messages" and the
+  // server answers "field messages is required". Catching it here names the real fix
+  // instead of reporting an opaque failure after a round trip.
+  if (looksLikeChatEndpoint(url)) {
+    return { endpoint: DEFAULT_ENDPOINT, reason: "protocol_mismatch" };
+  }
+  return { endpoint: url, reason: "" };
+}
+
+function looksLikeChatEndpoint(url) {
+  const lower = url.toLowerCase();
+  return lower.includes("/chat/completions") || lower.includes("/v1/messages");
+}
+
+// A chat endpoint has no sensible default. The System One URL is treated as
+// unconfigured because it is the leftover value of a config saved before the switch.
+function chatEndpoint(value) {
+  const url = httpsUrl(value);
+  if (url === "" || (url !== null && sameUrl(url, DEFAULT_ENDPOINT))) {
+    return { endpoint: DEFAULT_ENDPOINT, reason: "endpoint_required" };
+  }
+  if (url === null) {
+    return { endpoint: DEFAULT_ENDPOINT, reason: "invalid_endpoint" };
+  }
+  return { endpoint: url, reason: "" };
+}
+
 // The endpoint must be the https URL the host can grant. A trailing slash is
 // dropped so an otherwise correct URL still matches the granted rule.
-// An unusable value returns "" and the caller treats the check as unavailable.
-function endpointOf(value) {
+// Returns "" for an empty value and null for a value that cannot be fetched.
+function httpsUrl(value) {
   if (typeof value !== "string") {
-    return DEFAULT_ENDPOINT;
-  }
-  const trimmed = value.trim();
-  if (trimmed === "") {
-    return DEFAULT_ENDPOINT;
-  }
-  const url = trimmed.replace(/\/+$/, "");
-  if (!/^https:\/\/[^\s/?#]+\/\S*$/.test(url)) {
     return "";
   }
+  const url = value.trim().replace(/\/+$/, "");
+  if (url === "") {
+    return "";
+  }
+  if (!/^https:\/\/[^\s/?#]+\/\S*$/.test(url)) {
+    return null;
+  }
   return url;
+}
+
+function sameUrl(left, right) {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+// A chat server names its own models, so the System One default is not a usable
+// answer; keeping it would send jev-latest to a host that never heard of it.
+function modelIsSet(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const model = value.trim();
+  return model !== "" && model !== DEFAULT_MODEL;
 }
 
 export function apiKeyOf(config) {
@@ -183,6 +277,280 @@ export function readJudgment(payload, policy) {
   return { ok: true, scores: scores };
 }
 
+// temperature is left out for the same reason as response_format: the o-series and
+// gpt-5 reject anything but their default and answer 400, which this plugin turns into a
+// fail-closed 403 for every request. A model with a fixed default is still deterministic.
+export function buildOpenAIRequest(model, text, policy) {
+  return {
+    model: model,
+    messages: [
+      { role: "system", content: openAIInstructions(policy) },
+      { role: "user", content: text },
+    ],
+  };
+}
+
+// response_format is left out on purpose: compatible servers disagree on it, and a
+// rejected field would turn every check into a fail-closed 403. Asking in the prompt
+// costs nothing and works everywhere.
+function openAIInstructions(policy) {
+  const lines = [
+    "You are a content classifier. Score the user message against every category below.",
+    "Each category gives an id, a question, the criteria for a yes and for a no.",
+    "Answer with a single JSON object and nothing else, with no explanation and no Markdown:",
+    '{"scores":{"c0":0.0,"c1":0.0}}',
+    "Use the id of every category as a key. 0 means the message does not match at all,",
+    "1 means it matches completely, and values in between are allowed.",
+    "",
+  ];
+  const categories = policy && policy.categories ? policy.categories : [];
+  for (let i = 0; i < categories.length; i++) {
+    const category = categories[i];
+    lines.push("id: " + category.id);
+    lines.push("question: " + category.ask);
+    lines.push("yes: " + category.yes);
+    lines.push("no: " + category.no);
+    lines.push("");
+  }
+  return lines.join("\n").trim();
+}
+
+export function readOpenAIJudgment(payload, policy) {
+  const content = replyContent(payload);
+  if (content === null) {
+    return { ok: false, error: "bad_reply" };
+  }
+  const parsed = parseReply(content);
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, error: "bad_reply" };
+  }
+  const source = plainObject(parsed.scores) ? parsed.scores : parsed;
+  const categories = policy && policy.categories ? policy.categories : [];
+  let any = false;
+  for (let i = 0; i < categories.length && !any; i++) {
+    any = Object.prototype.hasOwnProperty.call(source, categories[i].id);
+  }
+  // No known id at all means the model answered something else entirely. One known
+  // id with holes below is a partial answer, and the missing id names the problem.
+  if (!any) {
+    return { ok: false, error: "bad_reply" };
+  }
+  const scores = {};
+  for (let i = 0; i < categories.length; i++) {
+    const category = categories[i];
+    const value = Object.prototype.hasOwnProperty.call(source, category.id) ? scoreOf(source[category.id]) : null;
+    // A chat model answers whatever it likes, so an unparsable or missing score
+    // must fail the check the same way a missing System One answer does.
+    if (value === null) {
+      return { ok: false, error: "missing_" + category.id };
+    }
+    scores[category.id] = value;
+  }
+  return { ok: true, scores: scores };
+}
+
+// choices[0].message.content is the shape every OpenAI-compatible server returns.
+// Some of them send an array of text parts instead of one string.
+function replyContent(payload) {
+  const choices = payload && payload.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    return null;
+  }
+  const message = choices[0] && choices[0].message;
+  if (!message || typeof message !== "object") {
+    return null;
+  }
+  const content = message.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return null;
+  }
+  const parts = [];
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i];
+    if (part && typeof part.text === "string") {
+      parts.push(part.text);
+    }
+  }
+  return parts.length === 0 ? null : parts.join("");
+}
+
+// Models still wrap JSON in fences or add a sentence, so fall back to the widest
+// brace span before giving up.
+function parseReply(content) {
+  const text = stripFence(content).trim();
+  const direct = parseJson(text);
+  if (direct !== null) {
+    return direct;
+  }
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    return null;
+  }
+  return parseJson(text.slice(start, end + 1));
+}
+
+// A fenced block is ```json on its own line, the body, then the closing fence.
+function stripFence(content) {
+  const text = content.trim();
+  if (!text.startsWith("```")) {
+    return text;
+  }
+  const firstBreak = text.indexOf("\n");
+  const body = firstBreak < 0 ? text.replace(/^`+/, "") : text.slice(firstBreak + 1);
+  return body.replace(/`{3,}\s*$/, "").trim();
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return null;
+  }
+}
+
+// Numbers arrive as JSON numbers, but a model may quote them, and either may be out
+// of range. Anything else is not a usable score.
+function scoreOf(value) {
+  if (typeof value === "number" && isFinite(value)) {
+    return clamp01(value);
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value.trim());
+    if (isFinite(parsed)) {
+      return clamp01(parsed);
+    }
+  }
+  return null;
+}
+
+function plainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// The bridge speaks chat completions, but carries the System One question map inside a
+// [questions] marker rather than a top-level field. A gateway such as New API parses the
+// body as OpenAI and silently drops unknown fields, so the question map has to travel as
+// ordinary message text; the bridge strips the marker again before calling TypeSafe, and
+// the marker never reaches the state that gets judged.
+export function buildBridgeRequest(model, text, policy) {
+  return {
+    model: model,
+    messages: [
+      { role: "system", content: questionsMarker(policy) },
+      { role: "user", content: text },
+    ],
+  };
+}
+
+// The marker body is the questions map itself, exactly what System One receives as the
+// top-level questions field.
+export function questionsMarker(policy) {
+  const questions = {};
+  const categories = policy && policy.categories ? policy.categories : [];
+  for (let i = 0; i < categories.length; i++) {
+    const category = categories[i];
+    questions[category.id] = noul(category.ask, category.yes, category.no);
+  }
+  return QUESTIONS_OPEN + "\n" + JSON.stringify(questions) + "\n" + QUESTIONS_CLOSE;
+}
+
+// One line per question, and the original TypeSafe answers object when the gateway
+// forwards it. Both are read: the answers object is not rounded, while the lines are
+// what survives a gateway that rewrites unknown response fields.
+export function readBridgeJudgment(payload, policy) {
+  const content = replyContent(payload);
+  const embedded = bridgeAnswers(payload);
+  const lines = content === null ? {} : parseScoreLines(content);
+  const categories = policy && policy.categories ? policy.categories : [];
+  let known = 0;
+  for (let i = 0; i < categories.length; i++) {
+    if (Object.prototype.hasOwnProperty.call(lines, categories[i].id)) {
+      known++;
+    }
+  }
+  // No known id anywhere means the endpoint answered something else entirely: a plain
+  // chat model returning prose, or an error page shaped like a completion.
+  if (known === 0 && Object.keys(embedded).length === 0) {
+    return { ok: false, error: "bad_reply" };
+  }
+  const scores = {};
+  for (let i = 0; i < categories.length; i++) {
+    const category = categories[i];
+    const fromAnswers = Object.prototype.hasOwnProperty.call(embedded, category.id)
+      ? embedded[category.id]
+      : null;
+    const fromLine = Object.prototype.hasOwnProperty.call(lines, category.id)
+      ? lines[category.id]
+      : null;
+    const value = fromAnswers === null ? fromLine : fromAnswers;
+    // A bridge drops a question it could not answer; a partial reply names the id.
+    if (value === null) {
+      return { ok: false, error: "missing_" + category.id };
+    }
+    scores[category.id] = value;
+  }
+  return { ok: true, scores: scores };
+}
+
+// A line is "id: probability", optionally followed by the confidence the bridge adds.
+const SCORE_LINE = /^\s*([A-Za-z0-9_.-]{1,64})\s*:\s*(-?\d+(?:\.\d+)?)\s*(?:\(confidence:\s*[^)]*\))?\s*$/;
+
+function parseScoreLines(content) {
+  const out = {};
+  // String.split takes a regex, so the file's own line endings decide nothing here.
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const hit = SCORE_LINE.exec(lines[i]);
+    if (!hit) {
+      continue;
+    }
+    const parsed = Number(hit[2]);
+    if (isFinite(parsed)) {
+      out[hit[1]] = clamp01(parsed);
+    }
+  }
+  return out;
+}
+
+// payload.typesafe.answers is the upstream object the bridge passes through verbatim.
+function bridgeAnswers(payload) {
+  const answers = payload && payload.typesafe && payload.typesafe.answers;
+  if (!plainObject(answers)) {
+    return {};
+  }
+  const out = {};
+  const ids = Object.keys(answers);
+  for (let i = 0; i < ids.length; i++) {
+    const value = numericAnswer(answers[ids[i]]);
+    if (value !== null) {
+      out[ids[i]] = value;
+    }
+  }
+  return out;
+}
+
+// noul and score are the two numeric answer types. A choice answer has no probability,
+// so it contributes nothing and the text line decides it instead.
+function numericAnswer(answer) {
+  if (!answer || typeof answer !== "object") {
+    return null;
+  }
+  if (typeof answer.noul === "number" && isFinite(answer.noul)) {
+    return clamp01(answer.noul);
+  }
+  if (typeof answer.score === "number" && isFinite(answer.score)) {
+    return clamp01(answer.score);
+  }
+  if (typeof answer.probability === "number" && isFinite(answer.probability)) {
+    return clamp01(answer.probability);
+  }
+  return null;
+}
+
 export function decide(scores, policy) {
   const categories = policy && policy.categories ? policy.categories : [];
   const ranked = [];
@@ -220,11 +588,24 @@ export function excerptOf(text, enabled) {
   if (!enabled || typeof text !== "string") {
     return "";
   }
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat.length <= 180) {
-    return flat;
+  return clip(flatText(text), 180);
+}
+
+// The upstream body is the only clue for a rejected configuration, so a failed call
+// keeps the first part of it. Error bodies are small, but a proxy may answer with a
+// full HTML page; the cap keeps that out of the KV record. Response headers are never
+// stored, so no credential can leak through here.
+const MAX_ERROR_DETAIL = 300;
+
+export function errorDetail(body) {
+  if (typeof body !== "string") {
+    return "";
   }
-  return flat.slice(0, 179) + "…";
+  return clip(flatText(body), MAX_ERROR_DETAIL);
+}
+
+function flatText(text) {
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function noul(instructions, yes, no) {

@@ -57,6 +57,7 @@ async function load() {
     current.labels.length,
     current.failClosed ? text.failClosed : text.failOpen,
     !current.keySet,
+    text.protocols[current.protocol],
   );
   refreshButton.textContent = text.refresh;
   clearButton.textContent = text.clear;
@@ -106,6 +107,15 @@ function renderItem(item) {
     quote.className = "excerpt";
     quote.textContent = record.excerpt;
     row.append(quote);
+  }
+
+  // The upstream error explains why a check could not run. It is the operator's own
+  // endpoint answering, so it is shown verbatim rather than translated.
+  if (record.detail) {
+    const why = document.createElement("p");
+    why.className = "detail";
+    why.textContent = record.detail;
+    row.append(why);
   }
 
   const bits = [];
