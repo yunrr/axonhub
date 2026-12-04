@@ -1753,12 +1753,18 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 					return nil, nil, fmt.Errorf("antigravity credential %q has no refresh token", entry.ID)
 				}
 
+				// Preserve persisted tokens across channel reloads for every entry,
+				// without mutating the channel's credential snapshot.
+				creds := *entry.Credentials
+				if creds.ClientID == "" {
+					creds.ClientID = antigravity.ClientID
+				}
+				if len(creds.Scopes) == 0 {
+					creds.Scopes = antigravity.Scopes
+				}
+
 				p := antigravity.NewTokenProvider(oauth.TokenProviderParams{
-					Credentials: &oauth.OAuthCredentials{
-						RefreshToken: entry.Credentials.RefreshToken,
-						ClientID:     antigravity.ClientID,
-						Scopes:       antigravity.Scopes,
-					},
+					Credentials: &creds,
 					HTTPClient:  httpClient,
 					OnRefreshed: svc.onOAuthEntryRefreshed(c, entry.ID),
 				})

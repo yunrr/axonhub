@@ -264,23 +264,30 @@ func (svc *ChannelService) assembleOAuthTokenProvider(
 // antigravityCredentialEntries normalizes an antigravity channel's credentials
 // into named entries. Entry-based channels are taken as-is; legacy channels
 // keep the "refreshToken|projectID" composite in APIKey and are parsed into a
-// single sentinel entry.
+// single sentinel entry. Reuse persisted OAuth only when it belongs to that
+// refresh token, so changing accounts cannot reuse the previous access token.
 func antigravityCredentialEntries(c *ent.Channel) []objects.NamedOAuthCredentials {
 	if len(c.Credentials.OAuths) > 0 {
 		return c.Credentials.OAuths
 	}
 
-	refreshToken, projectID := parseAntigravityCreds(c.Credentials.APIKey)
-	if refreshToken == "" {
+	refreshToken, projectID := parseAntigravityCreds(strings.TrimSpace(c.Credentials.APIKey))
+	creds := &oauth.OAuthCredentials{RefreshToken: refreshToken}
+	if saved := c.Credentials.OAuth; saved != nil &&
+		(refreshToken == "" || saved.RefreshToken == "" || saved.RefreshToken == refreshToken) {
+		*creds = *saved
+		if creds.RefreshToken == "" {
+			creds.RefreshToken = refreshToken
+		}
+	}
+	if creds.RefreshToken == "" && creds.AccessToken == "" {
 		return nil
 	}
 
 	return []objects.NamedOAuthCredentials{{
-		ID:        objects.OAuthCredentialRef,
-		ProjectID: projectID,
-		Credentials: &oauth.OAuthCredentials{
-			RefreshToken: refreshToken,
-		},
+		ID:          objects.OAuthCredentialRef,
+		ProjectID:   projectID,
+		Credentials: creds,
 	}}
 }
 

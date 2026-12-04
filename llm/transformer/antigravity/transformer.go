@@ -55,6 +55,14 @@ func WithCredentialSource(source RequestCredentialSource) Option {
 	}
 }
 
+// WithOAuthCredentials sets persisted OAuth credentials (including access token and expiry)
+// so the transformer reuses them instead of forcing an immediate refresh on reload.
+func WithOAuthCredentials(creds *oauth.OAuthCredentials) Option {
+	return func(t *Transformer) {
+		t.oauthCredentials = creds
+	}
+}
+
 // GetTokenProvider returns the OAuth token provider.
 func (t *Transformer) GetTokenProvider() *oauth.TokenProvider {
 	return t.tokenProvider
@@ -74,6 +82,7 @@ type Transformer struct {
 	tokenProvider     *oauth.TokenProvider
 	credentialSource  RequestCredentialSource
 	httpClient        *httpclient.HttpClient
+	oauthCredentials  *oauth.OAuthCredentials
 	onTokenRefreshed  func(ctx context.Context, refreshed *oauth.OAuthCredentials) error
 }
 
@@ -94,10 +103,10 @@ func NewTransformer(config Config, opts ...Option) (*Transformer, error) {
 		opt(t)
 	}
 
-	if config.APIKey != "" {
+	if config.APIKey != "" || t.oauthCredentials != nil {
 		t.initTokenProvider(config.APIKey)
 		// If Project is not explicitly set, try to extract it from credentials
-		if t.config.Project == "" {
+		if config.APIKey != "" && t.config.Project == "" {
 			_, projectID := parseCredentials(config.APIKey)
 			if projectID != "" {
 				t.config.Project = projectID
@@ -110,8 +119,30 @@ func NewTransformer(config Config, opts ...Option) (*Transformer, error) {
 
 func (t *Transformer) initTokenProvider(apiKey string) {
 	refreshToken, _ := parseCredentials(apiKey)
-	if refreshToken == "" {
+
+	var creds *oauth.OAuthCredentials
+	if saved := t.oauthCredentials; saved != nil &&
+		(refreshToken == "" || saved.RefreshToken == "" || saved.RefreshToken == refreshToken) {
+		copied := *saved
+		creds = &copied
+	} else {
+		creds = &oauth.OAuthCredentials{}
+	}
+
+	if creds.RefreshToken == "" {
+		creds.RefreshToken = refreshToken
+	}
+
+	if creds.RefreshToken == "" && creds.AccessToken == "" {
 		return
+	}
+
+	if creds.ClientID == "" {
+		creds.ClientID = ClientID
+	}
+
+	if len(creds.Scopes) == 0 {
+		creds.Scopes = Scopes
 	}
 
 	httpClient := t.httpClient
@@ -128,11 +159,7 @@ func (t *Transformer) initTokenProvider(apiKey string) {
 	}
 
 	t.tokenProvider = NewTokenProvider(oauth.TokenProviderParams{
-		Credentials: &oauth.OAuthCredentials{
-			RefreshToken: refreshToken,
-			ClientID:     ClientID,
-			Scopes:       Scopes,
-		},
+		Credentials: creds,
 		HTTPClient:  httpClient,
 		OnRefreshed: t.onTokenRefreshed,
 	})
