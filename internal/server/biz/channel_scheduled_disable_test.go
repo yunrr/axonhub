@@ -795,6 +795,92 @@ func TestScheduledDisableSurvivesQuotaReconcile(t *testing.T) {
 	require.Empty(t, quotaOwnedKeys(recovered))
 }
 
+func TestRunScheduledDisableSweepReenableAddedAfterDisable(t *testing.T) {
+	tz, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
+	disabledAt := time.Date(2026, 12, 3, 9, 0, 0, 0, tz)
+
+	schedule := func(reenable bool) *objects.ChannelScheduledDisable {
+		sd := &objects.ChannelScheduledDisable{
+			DisableCron:     "0 9 * * *",
+			DisableTimezone: "Asia/Shanghai",
+		}
+		if reenable {
+			sd.ReenableMode = "cron"
+			sd.ReenableCron = "0 18 * * *"
+			sd.ReenableTimezone = "Asia/Shanghai"
+		}
+		return sd
+	}
+
+	t.Run("recovers at the newly added re-enable time", func(t *testing.T) {
+		client, ctx, svc, ch := withScheduledDisablePolicy(t, "late-reenable", schedule(false))
+
+		changed, err := svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt)
+		require.NoError(t, err)
+		require.True(t, changed)
+		row, err := client.Channel.Get(ctx, ch.ID)
+		require.NoError(t, err)
+		require.Equal(t, channel.StatusDisabled, row.Status)
+		require.Nil(t, row.AutoDisableExpiresAt)
+
+		_, err = client.Channel.UpdateOneID(ch.ID).SetPolicies(objects.ChannelPolicies{ScheduledDisable: schedule(true)}).Save(ctx)
+		require.NoError(t, err)
+
+		changed, err = svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt.Add(8*time.Hour+59*time.Minute))
+		require.NoError(t, err)
+		require.False(t, changed)
+		row, err = client.Channel.Get(ctx, ch.ID)
+		require.NoError(t, err)
+		require.Equal(t, channel.StatusDisabled, row.Status)
+
+		changed, err = svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt.Add(9*time.Hour))
+		require.NoError(t, err)
+		require.True(t, changed)
+		row, err = client.Channel.Get(ctx, ch.ID)
+		require.NoError(t, err)
+		require.Equal(t, channel.StatusEnabled, row.Status)
+		require.Nil(t, row.AutoDisabledAt)
+		require.Nil(t, row.AutoDisableExpiresAt)
+		require.Empty(t, row.ErrorMessage)
+	})
+
+	t.Run("recovers immediately when the added time already passed", func(t *testing.T) {
+		client, ctx, svc, ch := withScheduledDisablePolicy(t, "late-reenable-past", schedule(false))
+
+		_, err := svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt)
+		require.NoError(t, err)
+		_, err = client.Channel.UpdateOneID(ch.ID).SetPolicies(objects.ChannelPolicies{ScheduledDisable: schedule(true)}).Save(ctx)
+		require.NoError(t, err)
+
+		changed, err := svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt.Add(10*time.Hour))
+		require.NoError(t, err)
+		require.True(t, changed)
+		row, err := client.Channel.Get(ctx, ch.ID)
+		require.NoError(t, err)
+		require.Equal(t, channel.StatusEnabled, row.Status)
+	})
+
+	t.Run("permanent key auto-disable is not touched", func(t *testing.T) {
+		client, ctx, svc, ch := withScheduledDisablePolicy(t, "late-reenable-error", schedule(true))
+
+		_, err := client.Channel.UpdateOneID(ch.ID).
+			SetStatus(channel.StatusDisabled).
+			SetErrorMessage(allKeysDisabledErrorPrefix + " (last error: 401)").
+			SetAutoDisabledAt(disabledAt).
+			ClearAutoDisableExpiresAt().
+			Save(ctx)
+		require.NoError(t, err)
+
+		changed, err := svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt.Add(9*time.Hour))
+		require.NoError(t, err)
+		require.False(t, changed)
+		row, err := client.Channel.Get(ctx, ch.ID)
+		require.NoError(t, err)
+		require.Equal(t, channel.StatusDisabled, row.Status)
+	})
+}
+
 // scheduledRevisionFixture fixes business time only; it never replaces the clock
 // or advances UpdatedAt to make a snapshot stale.
 func scheduledRevisionFixture(t *testing.T, client *ent.Client, ctx context.Context, reenable bool) (*ent.Channel, time.Time) {
@@ -1038,4 +1124,216 @@ func TestScheduledRevisionTwoClientsCompete(t *testing.T) {
 			}
 		})
 	}
+}
+
+// scheduledWithoutExpiryFixture uses the real Ent clock: only the business sweep
+// instant is selected. Adding the rule is an ordinary mutation after the disable.
+func scheduledWithoutExpiryFixture(t *testing.T, client *ent.Client, ctx context.Context) (*ent.Channel, time.Time) {
+	t.Helper()
+	now := time.Now().UTC()
+	disabledAt := now.Truncate(time.Minute).Add(-2 * time.Hour)
+	sd := &objects.ChannelScheduledDisable{DisableCron: fmt.Sprintf("%d %d * * *", disabledAt.Minute(), disabledAt.Hour())}
+	ch := createTestChannelWithAPIKeys(t, client, ctx, "revision-without-expiry", []string{"synthetic-key"})
+	_, err := client.Channel.UpdateOneID(ch.ID).SetPolicies(objects.ChannelPolicies{ScheduledDisable: sd}).Save(ctx)
+	require.NoError(t, err)
+	svc := newTestChannelService(client)
+	changed, err := svc.sweepChannelScheduledDisable(ctx, ch.ID, disabledAt)
+	require.NoError(t, err)
+	require.True(t, changed)
+	disabled := client.Channel.GetX(ctx, ch.ID)
+	require.Equal(t, channel.StatusDisabled, disabled.Status)
+	require.Nil(t, disabled.AutoDisableExpiresAt)
+	sd.ReenableMode = reenableModeCron
+	sd.ReenableCron = "* * * * *"
+	added, err := client.Channel.UpdateOneID(ch.ID).SetPolicies(objects.ChannelPolicies{ScheduledDisable: sd}).Save(ctx)
+	require.NoError(t, err)
+	require.Equal(t, disabled.Revision+1, added.Revision)
+	due, err := scheduledReenableDue(added.Policies.ScheduledDisable, *added.AutoDisabledAt)
+	require.NoError(t, err)
+	require.NotNil(t, due)
+	require.True(t, now.After(*due))
+	return client.Channel.GetX(ctx, ch.ID), now
+}
+
+func TestScheduledRevisionWithoutExpiryStaleAndRecovery(t *testing.T) {
+	first, second, raw, ctx := channelRevisionClients(t)
+	snapshot, now := scheduledWithoutExpiryFixture(t, first, ctx)
+	svc := newTestChannelService(first)
+	notifications := scheduledWebhook(t, first, svc)
+	bus := events.NewBus()
+	t.Cleanup(func() { require.NoError(t, bus.Close(context.Background())) })
+	svc.EventBus = bus
+	received := subscribeEvent(t, bus, events.TypeChannelAutoEnabled)
+
+	// A normal Ent edit owns its clock and must advance revision. Reproduce
+	// equal database timestamps only AFTER that real mutation; never replace
+	// TimeMixin's clock or manually advance the snapshot's version.
+	edited, err := second.Channel.UpdateOneID(snapshot.ID).SetRemark("ordinary concurrent edit").Save(ctx)
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Revision+1, edited.Revision)
+	result, err := raw.ExecContext(ctx, "UPDATE channels SET updated_at = ? WHERE id = ?", snapshot.UpdatedAt, snapshot.ID)
+	require.NoError(t, err)
+	affected, err := result.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), affected)
+	equalTimestamp := second.Channel.GetX(ctx, snapshot.ID)
+	require.True(t, equalTimestamp.UpdatedAt.Equal(snapshot.UpdatedAt))
+	require.Equal(t, edited.Revision, equalTimestamp.Revision)
+
+	var affectedWrites []int
+	first.Channel.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+			value, err := next.Mutate(ctx, mutation)
+			if err == nil && mutation.Op() == ent.OpUpdate {
+				affectedWrites = append(affectedWrites, value.(int))
+			}
+			return value, err
+		})
+	})
+	reads := observeScheduledPublication(first)
+	changed, err := svc.sweepScheduledReenableWithoutExpiry(ctx, snapshot)
+	require.NoError(t, err)
+	require.False(t, changed, "equal timestamp does not authorize an old revision")
+	require.Equal(t, []int{0}, affectedWrites, "stale bulk UPDATE must affect exactly zero rows")
+	require.Zero(t, reads.Load(), "stale write must not enter the notification boundary")
+	require.Zero(t, bus.Stats().Published)
+	require.Empty(t, received)
+	require.Empty(t, notifications)
+	stored := second.Channel.GetX(ctx, snapshot.ID)
+	require.EqualExportedValues(t, equalTimestamp, stored)
+
+	// The production dispatcher re-reads the version and must restore progress.
+	changed, err = svc.sweepChannelScheduledDisable(ctx, snapshot.ID, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, []int{0, 1}, affectedWrites)
+	require.Equal(t, int64(1), bus.Stats().Published)
+	require.Equal(t, snapshot.ID, requireEvent(t, received).Subject.Channel.ID)
+	require.Empty(t, received)
+	require.Empty(t, notifications)
+	stored = second.Channel.GetX(ctx, snapshot.ID)
+	require.Equal(t, edited.Revision+1, stored.Revision)
+	require.Equal(t, "ordinary concurrent edit", *stored.Remark)
+	require.Equal(t, channel.StatusEnabled, stored.Status)
+	require.Nil(t, stored.AutoDisabledAt)
+	require.Nil(t, stored.AutoDisableExpiresAt)
+	require.Nil(t, stored.ErrorMessage)
+	changed, err = svc.sweepChannelScheduledDisable(ctx, snapshot.ID, now)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, int64(1), bus.Stats().Published)
+}
+
+func TestScheduledRevisionWithoutExpiryTwoClientsCompete(t *testing.T) {
+	first, second, raw, firstCtx := channelRevisionClients(t)
+	secondCtx := authz.WithTestBypass(ent.NewContext(t.Context(), second))
+	snapshot, now := scheduledWithoutExpiryFixture(t, first, firstCtx)
+	otherSnapshot := second.Channel.GetX(secondCtx, snapshot.ID)
+	require.Equal(t, snapshot.Revision, otherSnapshot.Revision)
+	services := []*ChannelService{newTestChannelService(first), newTestChannelService(second)}
+	bus := events.NewBus()
+	t.Cleanup(func() { require.NoError(t, bus.Close(context.Background())) })
+	received := subscribeEvent(t, bus, events.TypeChannelAutoEnabled)
+	for _, svc := range services {
+		svc.EventBus = bus
+	}
+	firstReads := observeScheduledPublication(first)
+	secondReads := observeScheduledPublication(second)
+
+	// Both independent clients reach the SQL mutation boundary with the same
+	// snapshot. The barrier controls the test only; no process lock guards SQL.
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	affectedWrites := make(chan int, 4)
+	for _, client := range []*ent.Client{first, second} {
+		var entered atomic.Bool
+		client.Channel.Use(func(next ent.Mutator) ent.Mutator {
+			return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+				if mutation.Op() == ent.OpUpdate && entered.CompareAndSwap(false, true) {
+					ready <- struct{}{}
+					<-start
+				}
+				value, err := next.Mutate(ctx, mutation)
+				if err == nil && mutation.Op() == ent.OpUpdate {
+					affectedWrites <- value.(int)
+				}
+				return value, err
+			})
+		})
+	}
+	type result struct {
+		changed bool
+		err     error
+	}
+	results := make(chan result, 2)
+	for i, old := range []*ent.Channel{snapshot, otherSnapshot} {
+		go func() {
+			defer func() {
+				if p := recover(); p != nil {
+					t.Errorf("scheduled no-expiry competitor panicked: %v", p)
+					results <- result{err: fmt.Errorf("scheduled no-expiry competitor panic: %v", p)}
+				}
+			}()
+			ctx := firstCtx
+			if i == 1 {
+				ctx = secondCtx
+			}
+			changed, err := services[i].sweepScheduledReenableWithoutExpiry(ctx, old)
+			results <- result{changed: changed, err: err}
+		}()
+	}
+	<-ready
+	<-ready
+	close(start)
+	wins := 0
+	for range 2 {
+		r := <-results
+		require.NoError(t, r.err)
+		if r.changed {
+			wins++
+		}
+	}
+	require.Equal(t, 1, wins)
+	require.ElementsMatch(t, []int{0, 1}, []int{<-affectedWrites, <-affectedWrites})
+	require.Equal(t, int32(1), firstReads.Load()+secondReads.Load(), "only the winner enters publication")
+	require.Equal(t, int64(1), bus.Stats().Published)
+	require.Equal(t, snapshot.ID, requireEvent(t, received).Subject.Channel.ID)
+	require.Empty(t, received)
+	stored := first.Channel.GetX(firstCtx, snapshot.ID)
+	require.Equal(t, snapshot.Revision+1, stored.Revision)
+	require.Equal(t, channel.StatusEnabled, stored.Status)
+	require.Nil(t, stored.AutoDisabledAt)
+	require.Nil(t, stored.AutoDisableExpiresAt)
+	require.Nil(t, stored.ErrorMessage)
+
+	// Re-enter the same disabled state through a real Ent mutation (ABA),
+	// then equalize only its timestamp. The original snapshot still must lose.
+	restarted, err := second.Channel.UpdateOneID(snapshot.ID).
+		SetStatus(channel.StatusDisabled).SetErrorMessage(scheduledDisableReason).
+		SetAutoDisabledAt(*snapshot.AutoDisabledAt).ClearAutoDisableExpiresAt().Save(secondCtx)
+	require.NoError(t, err)
+	require.Equal(t, snapshot.Revision+2, restarted.Revision)
+	_, err = raw.ExecContext(secondCtx, "UPDATE channels SET updated_at = ? WHERE id = ?", snapshot.UpdatedAt, snapshot.ID)
+	require.NoError(t, err)
+	restarted = second.Channel.GetX(secondCtx, snapshot.ID)
+	require.True(t, restarted.UpdatedAt.Equal(snapshot.UpdatedAt))
+	changed, err := services[0].sweepScheduledReenableWithoutExpiry(firstCtx, snapshot)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Zero(t, <-affectedWrites)
+	require.Equal(t, int64(1), bus.Stats().Published)
+	require.Empty(t, received)
+	changed, err = services[1].sweepChannelScheduledDisable(secondCtx, snapshot.ID, now)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, 1, <-affectedWrites)
+	require.Equal(t, int64(2), bus.Stats().Published)
+	require.Equal(t, snapshot.ID, requireEvent(t, received).Subject.Channel.ID)
+	require.Empty(t, received)
+	stored = first.Channel.GetX(firstCtx, snapshot.ID)
+	require.Equal(t, restarted.Revision+1, stored.Revision)
+	require.Equal(t, channel.StatusEnabled, stored.Status)
+	require.Nil(t, stored.AutoDisabledAt)
+	require.Nil(t, stored.AutoDisableExpiresAt)
+	require.Nil(t, stored.ErrorMessage)
 }

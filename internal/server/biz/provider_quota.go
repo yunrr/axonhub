@@ -134,23 +134,6 @@ func nextQuotaErrorCount(prev int) int {
 	return prev + 1
 }
 
-// quotaStatusRank orders quota statuses by severity so multi-subscription
-// aggregation can pick the best usable account (see aggregateOAuthQuotaData).
-func quotaStatusRank(s providerquotastatus.Status) int {
-	switch s {
-	case providerquotastatus.StatusAvailable:
-		return 0
-	case providerquotastatus.StatusWarning:
-		return 1
-	case providerquotastatus.StatusExhausted:
-		return 2
-	case providerquotastatus.StatusUnknown:
-		return -1
-	default:
-		return -1
-	}
-}
-
 type QuotaChannelStatus struct {
 	ProviderType string
 	Status       providerquotastatus.Status
