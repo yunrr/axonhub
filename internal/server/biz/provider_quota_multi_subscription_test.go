@@ -131,7 +131,7 @@ func TestAggregateOAuthQuotaData(t *testing.T) {
 	require.Equal(t, "exhausted", result.RawData["_subscriptions"].([]map[string]any)[1]["status"])
 	require.Equal(t, "plus", result.RawData["plan_type"], "the representative subscription matches the channel-level status so the collapsed row is consistent")
 	require.Len(t, result.Limits, 2, "both subscriptions retain their measured windows")
-	limits := extractQuotaCacheLimits(svc.mergeLimitsIntoQuotaData(result))
+	limits := extractLimitsFromQuotaData(svc.mergeLimitsIntoQuotaData(result))
 	require.Len(t, limits, 2, "the cache preserves the account routing envelope")
 	state, _ := provider_quota.EvaluateQuotaRouting(limits, result.Status, provider_quota.QuotaLimitTypeToken, time.Now())
 	require.Equal(t, provider_quota.RoutingOpen, state, "one available subscription keeps the exhausted alternative from blocking routing")

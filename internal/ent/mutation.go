@@ -2118,6 +2118,8 @@ type ChannelMutation struct {
 	updated_at                   *time.Time
 	deleted_at                   *int
 	adddeleted_at                *int
+	revision                     *int64
+	addrevision                  *int64
 	_type                        *channel.Type
 	base_url                     *string
 	name                         *string
@@ -2391,6 +2393,62 @@ func (m *ChannelMutation) AddedDeletedAt() (r int, exists bool) {
 func (m *ChannelMutation) ResetDeletedAt() {
 	m.deleted_at = nil
 	m.adddeleted_at = nil
+}
+
+// SetRevision sets the "revision" field.
+func (m *ChannelMutation) SetRevision(i int64) {
+	m.revision = &i
+	m.addrevision = nil
+}
+
+// Revision returns the value of the "revision" field in the mutation.
+func (m *ChannelMutation) Revision() (r int64, exists bool) {
+	v := m.revision
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRevision returns the old "revision" field's value of the Channel entity.
+// If the Channel object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ChannelMutation) OldRevision(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRevision is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRevision requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRevision: %w", err)
+	}
+	return oldValue.Revision, nil
+}
+
+// AddRevision adds i to the "revision" field.
+func (m *ChannelMutation) AddRevision(i int64) {
+	if m.addrevision != nil {
+		*m.addrevision += i
+	} else {
+		m.addrevision = &i
+	}
+}
+
+// AddedRevision returns the value that was added to the "revision" field in this mutation.
+func (m *ChannelMutation) AddedRevision() (r int64, exists bool) {
+	v := m.addrevision
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetRevision resets all changes to the "revision" field.
+func (m *ChannelMutation) ResetRevision() {
+	m.revision = nil
+	m.addrevision = nil
 }
 
 // SetType sets the "type" field.
@@ -3711,7 +3769,7 @@ func (m *ChannelMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ChannelMutation) Fields() []string {
-	fields := make([]string, 0, 23)
+	fields := make([]string, 0, 24)
 	if m.created_at != nil {
 		fields = append(fields, channel.FieldCreatedAt)
 	}
@@ -3720,6 +3778,9 @@ func (m *ChannelMutation) Fields() []string {
 	}
 	if m.deleted_at != nil {
 		fields = append(fields, channel.FieldDeletedAt)
+	}
+	if m.revision != nil {
+		fields = append(fields, channel.FieldRevision)
 	}
 	if m._type != nil {
 		fields = append(fields, channel.FieldType)
@@ -3795,6 +3856,8 @@ func (m *ChannelMutation) Field(name string) (ent.Value, bool) {
 		return m.UpdatedAt()
 	case channel.FieldDeletedAt:
 		return m.DeletedAt()
+	case channel.FieldRevision:
+		return m.Revision()
 	case channel.FieldType:
 		return m.GetType()
 	case channel.FieldBaseURL:
@@ -3850,6 +3913,8 @@ func (m *ChannelMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldUpdatedAt(ctx)
 	case channel.FieldDeletedAt:
 		return m.OldDeletedAt(ctx)
+	case channel.FieldRevision:
+		return m.OldRevision(ctx)
 	case channel.FieldType:
 		return m.OldType(ctx)
 	case channel.FieldBaseURL:
@@ -3919,6 +3984,13 @@ func (m *ChannelMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetDeletedAt(v)
+		return nil
+	case channel.FieldRevision:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRevision(v)
 		return nil
 	case channel.FieldType:
 		v, ok := value.(channel.Type)
@@ -4071,6 +4143,9 @@ func (m *ChannelMutation) AddedFields() []string {
 	if m.adddeleted_at != nil {
 		fields = append(fields, channel.FieldDeletedAt)
 	}
+	if m.addrevision != nil {
+		fields = append(fields, channel.FieldRevision)
+	}
 	if m.addordering_weight != nil {
 		fields = append(fields, channel.FieldOrderingWeight)
 	}
@@ -4084,6 +4159,8 @@ func (m *ChannelMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
 	case channel.FieldDeletedAt:
 		return m.AddedDeletedAt()
+	case channel.FieldRevision:
+		return m.AddedRevision()
 	case channel.FieldOrderingWeight:
 		return m.AddedOrderingWeight()
 	}
@@ -4101,6 +4178,13 @@ func (m *ChannelMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddDeletedAt(v)
+		return nil
+	case channel.FieldRevision:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddRevision(v)
 		return nil
 	case channel.FieldOrderingWeight:
 		v, ok := value.(int)
@@ -4219,6 +4303,9 @@ func (m *ChannelMutation) ResetField(name string) error {
 		return nil
 	case channel.FieldDeletedAt:
 		m.ResetDeletedAt()
+		return nil
+	case channel.FieldRevision:
+		m.ResetRevision()
 		return nil
 	case channel.FieldType:
 		m.ResetType()

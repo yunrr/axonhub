@@ -70,6 +70,11 @@ func DeletedAt(v int) predicate.Channel {
 	return predicate.Channel(sql.FieldEQ(FieldDeletedAt, v))
 }
 
+// Revision applies equality check predicate on the "revision" field. It's identical to RevisionEQ.
+func Revision(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldEQ(FieldRevision, v))
+}
+
 // BaseURL applies equality check predicate on the "base_url" field. It's identical to BaseURLEQ.
 func BaseURL(v string) predicate.Channel {
 	return predicate.Channel(sql.FieldEQ(FieldBaseURL, v))
@@ -238,6 +243,46 @@ func DeletedAtLT(v int) predicate.Channel {
 // DeletedAtLTE applies the LTE predicate on the "deleted_at" field.
 func DeletedAtLTE(v int) predicate.Channel {
 	return predicate.Channel(sql.FieldLTE(FieldDeletedAt, v))
+}
+
+// RevisionEQ applies the EQ predicate on the "revision" field.
+func RevisionEQ(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldEQ(FieldRevision, v))
+}
+
+// RevisionNEQ applies the NEQ predicate on the "revision" field.
+func RevisionNEQ(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldNEQ(FieldRevision, v))
+}
+
+// RevisionIn applies the In predicate on the "revision" field.
+func RevisionIn(vs ...int64) predicate.Channel {
+	return predicate.Channel(sql.FieldIn(FieldRevision, vs...))
+}
+
+// RevisionNotIn applies the NotIn predicate on the "revision" field.
+func RevisionNotIn(vs ...int64) predicate.Channel {
+	return predicate.Channel(sql.FieldNotIn(FieldRevision, vs...))
+}
+
+// RevisionGT applies the GT predicate on the "revision" field.
+func RevisionGT(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldGT(FieldRevision, v))
+}
+
+// RevisionGTE applies the GTE predicate on the "revision" field.
+func RevisionGTE(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldGTE(FieldRevision, v))
+}
+
+// RevisionLT applies the LT predicate on the "revision" field.
+func RevisionLT(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldLT(FieldRevision, v))
+}
+
+// RevisionLTE applies the LTE predicate on the "revision" field.
+func RevisionLTE(v int64) predicate.Channel {
+	return predicate.Channel(sql.FieldLTE(FieldRevision, v))
 }
 
 // TypeEQ applies the EQ predicate on the "type" field.

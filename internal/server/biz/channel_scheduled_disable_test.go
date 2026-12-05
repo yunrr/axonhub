@@ -3,6 +3,7 @@
 //
 //	internal/server/biz/channel_scheduled_disable.go
 //	internal/server/biz/channel_auto_disable_test.go
+//	internal/server/biz/channel_revision_test.go
 //
 // 注意事项:
 //
@@ -13,6 +14,10 @@ package biz
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +30,9 @@ import (
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/ent/enttest"
 	"github.com/looplj/axonhub/internal/objects"
+	"github.com/looplj/axonhub/internal/server/events"
 	"github.com/looplj/axonhub/internal/server/scheduler"
+	"github.com/looplj/axonhub/llm/httpclient"
 )
 
 func TestNormalizeScheduledDisable(t *testing.T) {
@@ -576,7 +583,7 @@ func TestRegisterScheduledTasksInclScheduledDisable(t *testing.T) {
 
 func TestSweepScheduledDisableStaleScheduleDoesNotFire(t *testing.T) {
 	// The sweep fires a guarded UPDATE for the channel row it read. Any admin
-	// edit landing between the read and the write advances UpdatedAt, so the
+	// edit landing between the read and the write advances Revision, so the
 	// UPDATE must affect 0 rows and the channel must not be disabled.
 	now := time.Now().UTC().Truncate(time.Minute)
 	client, ctx, svc, ch := withScheduledDisablePolicy(t, "stale-disable", &objects.ChannelScheduledDisable{
@@ -786,4 +793,249 @@ func TestScheduledDisableSurvivesQuotaReconcile(t *testing.T) {
 	require.NotNil(t, recovered.AutoDisableExpiresAt)
 	require.True(t, recovered.AutoDisableExpiresAt.Equal(expiresAt))
 	require.Empty(t, quotaOwnedKeys(recovered))
+}
+
+// scheduledRevisionFixture fixes business time only; it never replaces the clock
+// or advances UpdatedAt to make a snapshot stale.
+func scheduledRevisionFixture(t *testing.T, client *ent.Client, ctx context.Context, reenable bool) (*ent.Channel, time.Time) {
+	t.Helper()
+	now := time.Date(2026, time.November, 16, 6, 0, 0, 0, time.UTC)
+	ch := createTestChannelWithAPIKeys(t, client, ctx, "revision-scheduled", []string{"synthetic-key"})
+	u := client.Channel.UpdateOneID(ch.ID).
+		SetRemark("A").
+		SetUpdatedAt(now.Add(-2 * time.Hour)).
+		SetPolicies(objects.ChannelPolicies{ScheduledDisable: &objects.ChannelScheduledDisable{
+			DisableCron: "0 6 * * *", ReenableMode: "cron", ReenableCron: "0 7 * * *",
+		}})
+	if reenable {
+		u.SetStatus(channel.StatusDisabled).SetErrorMessage(scheduledDisableReason).
+			SetAutoDisabledAt(now.Add(-time.Hour)).SetAutoDisableExpiresAt(now.Add(-time.Minute))
+	}
+	stored, err := u.Save(ctx)
+	require.NoError(t, err)
+	return stored, now
+}
+
+// observeScheduledPublication counts the synchronous row reads at both publish
+// boundaries. A rejected bulk UPDATE does no reads; a publication must read the
+// row before it can notify. This proves zero notification attempts without sleeps.
+func observeScheduledPublication(client *ent.Client) *atomic.Int32 {
+	reads := &atomic.Int32{}
+	client.Channel.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+		return ent.QuerierFunc(func(ctx context.Context, query ent.Query) (ent.Value, error) {
+			reads.Add(1)
+			return next.Query(ctx, query)
+		})
+	}))
+	return reads
+}
+
+func scheduledWebhook(t *testing.T, client *ent.Client, services ...*ChannelService) <-chan string {
+	t.Helper()
+	notifications := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read scheduled webhook: %v", err)
+		}
+		notifications <- string(body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	system := newTestSystemServiceWithWebhookConfig(t, client, WebhookNotifierConfig{
+		Targets: []WebhookTarget{{Name: "scheduled", Enabled: true, URL: server.URL, TimeoutMs: 1000,
+			Body: `{"event":"{{.Event}}","trigger":"{{.Trigger.Type}}"}`}},
+		Subscriptions: []WebhookSubscription{{Event: EventChannelAutoDisabled, TargetNames: []string{"scheduled"}}},
+	})
+	for _, svc := range services {
+		svc.SystemService = system
+		svc.WebhookNotifier = NewWebhookNotifier(system, httpclient.NewHttpClient())
+	}
+	return notifications
+}
+
+func requireScheduledWebhook(t *testing.T, notifications <-chan string) {
+	t.Helper()
+	select {
+	case body := <-notifications:
+		require.JSONEq(t, `{"event":"channel.auto_disabled","trigger":"scheduled"}`, body)
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled disable did not publish its webhook")
+	}
+}
+
+func TestScheduledRevisionStaleAndRecovery(t *testing.T) {
+	for _, reenable := range []bool{false, true} {
+		for _, edit := range []string{"equal_updated_at", "backwards_updated_at", "remark_ABA"} {
+			t.Run(fmt.Sprintf("reenable=%t/%s", reenable, edit), func(t *testing.T) {
+				first, second, _, ctx := channelRevisionClients(t)
+				snapshot, now := scheduledRevisionFixture(t, first, ctx, reenable)
+				svc := newTestChannelService(first)
+				notifications := scheduledWebhook(t, first, svc)
+				bus := events.NewBus()
+				t.Cleanup(func() { require.NoError(t, bus.Close(context.Background())) })
+				svc.EventBus = bus
+				received := subscribeEvent(t, bus, events.TypeChannelAutoEnabled)
+
+				editedAt := snapshot.UpdatedAt
+				if edit == "backwards_updated_at" {
+					editedAt = editedAt.Add(-time.Hour)
+				}
+				edited, err := second.Channel.UpdateOneID(snapshot.ID).SetRemark("B").SetUpdatedAt(editedAt).Save(ctx)
+				require.NoError(t, err)
+				wantRevision := snapshot.Revision + 1
+				wantRemark := "B"
+				if edit == "remark_ABA" {
+					edited, err = second.Channel.UpdateOneID(snapshot.ID).SetRemark("A").SetUpdatedAt(snapshot.UpdatedAt).Save(ctx)
+					require.NoError(t, err)
+					wantRevision++
+					wantRemark = "A"
+				}
+				require.True(t, edited.UpdatedAt.Equal(editedAt))
+				require.Equal(t, wantRevision, edited.Revision)
+
+				reads := observeScheduledPublication(first)
+				var changed bool
+				if reenable {
+					changed, err = svc.sweepScheduledReenable(ctx, snapshot, now)
+				} else {
+					changed, err = svc.sweepScheduledDisable(ctx, snapshot, snapshot.Policies.ScheduledDisable, now)
+				}
+				require.NoError(t, err)
+				require.False(t, changed)
+				require.Zero(t, reads.Load(), "stale write must not enter either notification boundary")
+				require.Zero(t, bus.Stats().Published)
+				require.Empty(t, notifications)
+				require.Empty(t, received)
+				stored := second.Channel.GetX(ctx, snapshot.ID)
+				require.Equal(t, edited.Revision, stored.Revision)
+				require.True(t, stored.UpdatedAt.Equal(editedAt))
+				require.Equal(t, wantRemark, *stored.Remark)
+				require.Equal(t, snapshot.Status, stored.Status)
+				require.Equal(t, snapshot.AutoDisabledAt, stored.AutoDisabledAt)
+				require.Equal(t, snapshot.AutoDisableExpiresAt, stored.AutoDisableExpiresAt)
+				require.Equal(t, snapshot.ErrorMessage, stored.ErrorMessage)
+
+				// A genuine re-read, not a copied/incremented version, restores progress.
+				fresh := first.Channel.GetX(ctx, snapshot.ID)
+				if reenable {
+					changed, err = svc.sweepScheduledReenable(ctx, fresh, now)
+				} else {
+					changed, err = svc.sweepScheduledDisable(ctx, fresh, fresh.Policies.ScheduledDisable, now)
+				}
+				require.NoError(t, err)
+				require.True(t, changed)
+				if reenable {
+					require.Equal(t, int64(1), bus.Stats().Published)
+					require.Equal(t, fresh.ID, requireEvent(t, received).Subject.Channel.ID)
+				} else {
+					requireScheduledWebhook(t, notifications)
+				}
+				stored = second.Channel.GetX(ctx, snapshot.ID)
+				require.Equal(t, wantRevision+1, stored.Revision)
+				require.Equal(t, wantRemark, *stored.Remark)
+				if reenable {
+					require.Equal(t, channel.StatusEnabled, stored.Status)
+					require.Nil(t, stored.AutoDisabledAt)
+					require.Nil(t, stored.AutoDisableExpiresAt)
+					require.Nil(t, stored.ErrorMessage)
+				} else {
+					require.Equal(t, channel.StatusDisabled, stored.Status)
+					require.Equal(t, scheduledDisableReason, *stored.ErrorMessage)
+					require.True(t, stored.AutoDisabledAt.Equal(now))
+					require.True(t, stored.AutoDisableExpiresAt.Equal(now.Add(time.Hour)))
+				}
+			})
+		}
+	}
+}
+
+func TestScheduledRevisionTwoClientsCompete(t *testing.T) {
+	for _, reenable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reenable=%t", reenable), func(t *testing.T) {
+			first, second, _, firstCtx := channelRevisionClients(t)
+			secondCtx := authz.WithTestBypass(ent.NewContext(t.Context(), second))
+			snapshot, now := scheduledRevisionFixture(t, first, firstCtx, reenable)
+			otherSnapshot := second.Channel.GetX(secondCtx, snapshot.ID)
+			require.Equal(t, snapshot.Revision, otherSnapshot.Revision)
+			services := []*ChannelService{newTestChannelService(first), newTestChannelService(second)}
+			notifications := scheduledWebhook(t, first, services...)
+			bus := events.NewBus()
+			t.Cleanup(func() { require.NoError(t, bus.Close(context.Background())) })
+			received := subscribeEvent(t, bus, events.TypeChannelAutoEnabled)
+			for _, svc := range services {
+				svc.EventBus = bus
+			}
+			firstReads := observeScheduledPublication(first)
+			secondReads := observeScheduledPublication(second)
+
+			// Both callers hold the same old version before either SQL UPDATE.
+			ready := make(chan struct{}, 2)
+			start := make(chan struct{})
+			for _, client := range []*ent.Client{first, second} {
+				client.Channel.Use(func(next ent.Mutator) ent.Mutator {
+					return ent.MutateFunc(func(ctx context.Context, mutation ent.Mutation) (ent.Value, error) {
+						ready <- struct{}{}
+						<-start
+						return next.Mutate(ctx, mutation)
+					})
+				})
+			}
+			type result struct {
+				changed bool
+				err     error
+			}
+			results := make(chan result, 2)
+			for i, old := range []*ent.Channel{snapshot, otherSnapshot} {
+				go func() {
+					defer func() {
+						if p := recover(); p != nil {
+							t.Errorf("scheduled competitor panicked: %v", p)
+							results <- result{err: fmt.Errorf("scheduled competitor panic: %v", p)}
+						}
+					}()
+					ctx := firstCtx
+					if i == 1 {
+						ctx = secondCtx
+					}
+					var changed bool
+					var err error
+					if reenable {
+						changed, err = services[i].sweepScheduledReenable(ctx, old, now)
+					} else {
+						changed, err = services[i].sweepScheduledDisable(ctx, old, old.Policies.ScheduledDisable, now)
+					}
+					results <- result{changed: changed, err: err}
+				}()
+			}
+			<-ready
+			<-ready
+			close(start)
+			wins := 0
+			for range 2 {
+				r := <-results
+				require.NoError(t, r.err)
+				if r.changed {
+					wins++
+				}
+			}
+			require.Equal(t, 1, wins)
+			require.Equal(t, int32(1), firstReads.Load()+secondReads.Load(), "loser must not enter a notification boundary")
+			if reenable {
+				require.Equal(t, int64(1), bus.Stats().Published)
+				require.Equal(t, snapshot.ID, requireEvent(t, received).Subject.Channel.ID)
+				require.Empty(t, received)
+			} else {
+				requireScheduledWebhook(t, notifications)
+				require.Empty(t, notifications)
+			}
+			stored := first.Channel.GetX(firstCtx, snapshot.ID)
+			require.Equal(t, snapshot.Revision+1, stored.Revision)
+			if reenable {
+				require.Equal(t, channel.StatusEnabled, stored.Status)
+			} else {
+				require.Equal(t, channel.StatusDisabled, stored.Status)
+			}
+		})
+	}
 }

@@ -154,14 +154,19 @@ func init() {
 		})
 	}
 	channelMixinHooks1 := channelMixin[1].Hooks()
+	channelMixinHooks2 := channelMixin[2].Hooks()
 
 	channel.Hooks[1] = channelMixinHooks1[0]
+
+	channel.Hooks[2] = channelMixinHooks2[0]
 	channelMixinInters1 := channelMixin[1].Interceptors()
 	channel.Interceptors[0] = channelMixinInters1[0]
 	channelMixinFields0 := channelMixin[0].Fields()
 	_ = channelMixinFields0
 	channelMixinFields1 := channelMixin[1].Fields()
 	_ = channelMixinFields1
+	channelMixinFields2 := channelMixin[2].Fields()
+	_ = channelMixinFields2
 	channelFields := schema.Channel{}.Fields()
 	_ = channelFields
 	// channelDescCreatedAt is the schema descriptor for created_at field.
@@ -178,6 +183,10 @@ func init() {
 	channelDescDeletedAt := channelMixinFields1[0].Descriptor()
 	// channel.DefaultDeletedAt holds the default value on creation for the deleted_at field.
 	channel.DefaultDeletedAt = channelDescDeletedAt.Default.(int)
+	// channelDescRevision is the schema descriptor for revision field.
+	channelDescRevision := channelMixinFields2[0].Descriptor()
+	// channel.DefaultRevision holds the default value on creation for the revision field.
+	channel.DefaultRevision = channelDescRevision.Default.(int64)
 	// channelDescDisabledAPIKeys is the schema descriptor for disabled_api_keys field.
 	channelDescDisabledAPIKeys := channelFields[5].Descriptor()
 	// channel.DefaultDisabledAPIKeys holds the default value on creation for the disabled_api_keys field.

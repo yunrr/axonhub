@@ -364,9 +364,9 @@ func (svc *ChannelService) sweepScheduledDisable(ctx context.Context, ch *ent.Ch
 			channel.IDEQ(ch.ID),
 			channel.StatusEQ(channel.StatusEnabled),
 			// The schedule may have been removed or changed between the read
-			// above and this write: any edit advances UpdatedAt, so a stale
+			// above and this write: any Ent edit advances Revision, so a stale
 			// schedule must not fire (affected == 0 skips the channel).
-			channel.UpdatedAtEQ(ch.UpdatedAt),
+			channel.RevisionEQ(ch.Revision),
 		).
 		SetStatus(channel.StatusDisabled).
 		SetErrorMessage(scheduledDisableReason).
@@ -410,7 +410,7 @@ func (svc *ChannelService) sweepScheduledReenable(ctx context.Context, ch *ent.C
 			// Same compare-and-set as the disable half: an edit after the
 			// sweep's read (e.g. the schedule was removed) must not be
 			// overwritten by a stale re-enable (affected == 0 skips it).
-			channel.UpdatedAtEQ(ch.UpdatedAt),
+			channel.RevisionEQ(ch.Revision),
 		).
 		SetStatus(channel.StatusEnabled).
 		ClearErrorMessage().

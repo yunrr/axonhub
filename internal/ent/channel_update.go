@@ -64,6 +64,27 @@ func (_u *ChannelUpdate) AddDeletedAt(v int) *ChannelUpdate {
 	return _u
 }
 
+// SetRevision sets the "revision" field.
+func (_u *ChannelUpdate) SetRevision(v int64) *ChannelUpdate {
+	_u.mutation.ResetRevision()
+	_u.mutation.SetRevision(v)
+	return _u
+}
+
+// SetNillableRevision sets the "revision" field if the given value is not nil.
+func (_u *ChannelUpdate) SetNillableRevision(v *int64) *ChannelUpdate {
+	if v != nil {
+		_u.SetRevision(*v)
+	}
+	return _u
+}
+
+// AddRevision adds value to the "revision" field.
+func (_u *ChannelUpdate) AddRevision(v int64) *ChannelUpdate {
+	_u.mutation.AddRevision(v)
+	return _u
+}
+
 // SetType sets the "type" field.
 func (_u *ChannelUpdate) SetType(v channel.Type) *ChannelUpdate {
 	_u.mutation.SetType(v)
@@ -699,6 +720,12 @@ func (_u *ChannelUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.AddedDeletedAt(); ok {
 		_spec.AddField(channel.FieldDeletedAt, field.TypeInt, value)
 	}
+	if value, ok := _u.mutation.Revision(); ok {
+		_spec.SetField(channel.FieldRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRevision(); ok {
+		_spec.AddField(channel.FieldRevision, field.TypeInt64, value)
+	}
 	if value, ok := _u.mutation.GetType(); ok {
 		_spec.SetField(channel.FieldType, field.TypeEnum, value)
 	}
@@ -1123,6 +1150,27 @@ func (_u *ChannelUpdateOne) SetNillableDeletedAt(v *int) *ChannelUpdateOne {
 // AddDeletedAt adds value to the "deleted_at" field.
 func (_u *ChannelUpdateOne) AddDeletedAt(v int) *ChannelUpdateOne {
 	_u.mutation.AddDeletedAt(v)
+	return _u
+}
+
+// SetRevision sets the "revision" field.
+func (_u *ChannelUpdateOne) SetRevision(v int64) *ChannelUpdateOne {
+	_u.mutation.ResetRevision()
+	_u.mutation.SetRevision(v)
+	return _u
+}
+
+// SetNillableRevision sets the "revision" field if the given value is not nil.
+func (_u *ChannelUpdateOne) SetNillableRevision(v *int64) *ChannelUpdateOne {
+	if v != nil {
+		_u.SetRevision(*v)
+	}
+	return _u
+}
+
+// AddRevision adds value to the "revision" field.
+func (_u *ChannelUpdateOne) AddRevision(v int64) *ChannelUpdateOne {
+	_u.mutation.AddRevision(v)
 	return _u
 }
 
@@ -1790,6 +1838,12 @@ func (_u *ChannelUpdateOne) sqlSave(ctx context.Context) (_node *Channel, err er
 	}
 	if value, ok := _u.mutation.AddedDeletedAt(); ok {
 		_spec.AddField(channel.FieldDeletedAt, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.Revision(); ok {
+		_spec.SetField(channel.FieldRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedRevision(); ok {
+		_spec.AddField(channel.FieldRevision, field.TypeInt64, value)
 	}
 	if value, ok := _u.mutation.GetType(); ok {
 		_spec.SetField(channel.FieldType, field.TypeEnum, value)

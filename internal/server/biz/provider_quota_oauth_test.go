@@ -1,4 +1,4 @@
-// 职责: 验证 OAuth 账户额度、路由、禁用恢复、重置目标与旧快照兼容。
+// 职责: 验证 OAuth 账户额度、路由、禁用恢复、重置目标与现行快照持久化。
 // 关联文件:
 //
 //	internal/server/biz/provider_quota_oauth.go
@@ -413,7 +413,7 @@ func TestOAuthQuota_AllFailuresKeepRowsAndBackoff(t *testing.T) {
 	require.NotContains(t, ch.Edges.ProviderQuotaStatus.QuotaData, "error_count")
 }
 
-func TestOAuthQuota_CacheRoundTripLegacyGuardAndStableIdentity(t *testing.T) {
+func TestOAuthQuota_CacheRoundTripAndStableIdentity(t *testing.T) {
 	svc := &ProviderQuotaService{}
 	ch, checks := oauthQuotaFixture("available", "exhausted")
 	data := svc.aggregateOAuthQuotaData(ch, "codex", checks, time.Now())
@@ -422,9 +422,8 @@ func TestOAuthQuota_CacheRoundTripLegacyGuardAndStableIdentity(t *testing.T) {
 	require.NoError(t, err)
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.Equal(t, data.Limits, extractQuotaCacheLimits(decoded))
-	delete(decoded, "_quota_accounts_version")
-	require.Empty(t, extractQuotaCacheLimits(decoded), "old representative limits must not become routing limits")
+	require.Equal(t, data.Limits, extractLimitsFromQuotaData(decoded))
+	require.Equal(t, float64(1), decoded["_quota_accounts_version"])
 	oldRef := data.APIKeyQuotas[0].Ref
 	checks[0].Entry.Credentials = &objects.OAuthCredentials{AccessToken: "replacement-token"}
 	data = svc.aggregateOAuthQuotaData(ch, "codex", checks, time.Now())
@@ -436,95 +435,72 @@ func TestOAuthQuota_CacheRoundTripLegacyGuardAndStableIdentity(t *testing.T) {
 		SetStatus(providerquotastatus.StatusAvailable).SetReady(true).SetNextCheckAt(time.Now()).SetQuotaData(decoded).Save(env.ctx)
 	require.NoError(t, err)
 	env.quota.loadQuotaCache(env.ctx)
-	require.Nil(t, env.quota.GetQuotaStatus(env.ctx, stored.ID), "legacy capacity requires a new observation, while the stored UI payload remains readable")
-	_, err = env.client.ProviderQuotaStatus.Update().SetQuotaData(payload).Save(env.ctx)
-	require.NoError(t, err)
-	env.quota.loadQuotaCache(env.ctx)
 	cached := env.quota.GetQuotaStatus(env.ctx, stored.ID)
 	require.NotNil(t, cached)
-	require.Equal(t, extractQuotaCacheLimits(payload), cached.Limits, "the fresh envelope survives database JSON and service cache loading")
+	require.Equal(t, extractLimitsFromQuotaData(payload), cached.Limits, "the fresh envelope survives database JSON and service cache loading")
 	state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
 	require.Equal(t, provider_quota.RoutingOpen, state)
 }
 
-func TestOAuthQuota_LegacyExhaustedFailureTrustBoundary(t *testing.T) {
-	for _, tt := range []struct {
-		name    string
-		version any
-		trusted bool
-	}{
-		{name: "legacy without version"},
-		{name: "legacy with invalid version", version: "1"},
-		{name: "trusted exhausted keeps its last observation", version: 1, trusted: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			env := setupQuotaKeyTestEnv(t)
-			ch := createOAuthQuotaChannel(t, env, 2)
-			fixture, checks := oauthQuotaFixture("exhausted", "exhausted")
-			data := env.quota.aggregateOAuthQuotaData(fixture, "codex", checks, time.Now())
-			payload := env.quota.mergeLimitsIntoQuotaData(data)
-			delete(payload, "_quota_accounts_version")
-			if tt.version != nil {
-				payload["_quota_accounts_version"] = tt.version
-			}
-			payload["display_marker"] = "preserved legacy display"
-			_, err := env.client.ProviderQuotaStatus.Create().SetChannelID(ch.ID).
-				SetProviderType(providerquotastatus.ProviderTypeCodex).
-				SetStatus(providerquotastatus.StatusExhausted).SetReady(false).
-				SetNextCheckAt(time.Now()).SetQuotaData(payload).Save(env.ctx)
-			require.NoError(t, err)
-			env.quota.loadQuotaCache(env.ctx)
-			if tt.trusted {
-				require.NotNil(t, env.quota.GetQuotaStatus(env.ctx, ch.ID))
-			} else {
-				require.Nil(t, env.quota.GetQuotaStatus(env.ctx, ch.ID))
-			}
+func TestOAuthQuota_ExhaustedSnapshotSurvivesTransientFailure(t *testing.T) {
+	env := setupQuotaKeyTestEnv(t)
+	ch := createOAuthQuotaChannel(t, env, 2)
+	fixture, checks := oauthQuotaFixture("exhausted", "exhausted")
+	data := env.quota.aggregateOAuthQuotaData(fixture, "codex", checks, time.Now())
+	payload := env.quota.mergeLimitsIntoQuotaData(data)
+	payload["display_marker"] = "preserved account display"
+	_, err := env.client.ProviderQuotaStatus.Create().SetChannelID(ch.ID).
+		SetProviderType(providerquotastatus.ProviderTypeCodex).
+		SetStatus(providerquotastatus.StatusExhausted).SetReady(false).
+		SetNextCheckAt(time.Now()).SetQuotaData(payload).Save(env.ctx)
+	require.NoError(t, err)
+	env.quota.loadQuotaCache(env.ctx)
+	initial := env.quota.GetQuotaStatus(env.ctx, ch.ID)
+	require.NotNil(t, initial)
 
-			checker := &oauthObservationChecker{statuses: map[string]string{"secret-token-0": "failure", "secret-token-1": "failure"}}
-			env.quota.checkers["codex"] = checker
-			var previousNextCheck time.Time
-			for failure := 1; failure <= 2; failure++ {
-				env.poll(t)
-				stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
-				require.Equal(t, providerquotastatus.StatusExhausted, stored.Status, "the persisted display survives a transient poll failure")
-				require.False(t, stored.Ready)
-				require.Equal(t, "preserved legacy display", stored.QuotaData["display_marker"])
-				require.NotEmpty(t, stored.QuotaData["error_code"])
-				require.EqualValues(t, failure, stored.QuotaData["error_count"])
-				require.True(t, stored.NextCheckAt.After(time.Now()))
-				require.True(t, stored.NextCheckAt.After(previousNextCheck))
-				previousNextCheck = stored.NextCheckAt
-				require.Equal(t, tt.trusted, hasQuotaAccountEnvelope(stored.QuotaData), "failure rows cannot certify old capacity")
-				rows := stored.QuotaData["_subscriptions"].([]any)
-				require.Len(t, rows, 2)
-				for _, raw := range rows {
-					row := raw.(map[string]any)
-					require.Equal(t, "unknown", row["status"])
-					require.Equal(t, provider_quota.APIKeyQuotaErrorCheckFailed, row["errorCode"])
-				}
-				cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
-				if tt.trusted {
-					require.NotNil(t, cached)
-					state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
-					require.Equal(t, provider_quota.RoutingExhausted, state, "a trusted exhausted observation remains authoritative during a transient failure")
-				} else {
-					require.Nil(t, cached, "a failed poll must not reintroduce legacy exhausted capacity rejected at startup")
-				}
-			}
-
-			checker.statuses["secret-token-0"] = "available"
-			checker.statuses["secret-token-1"] = "exhausted"
-			env.poll(t)
-			stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
-			require.Equal(t, providerquotastatus.StatusAvailable, stored.Status)
-			require.True(t, hasQuotaAccountEnvelope(stored.QuotaData))
-			require.NotContains(t, stored.QuotaData, "error_count")
-			cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
-			require.NotNil(t, cached)
-			state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
-			require.Equal(t, provider_quota.RoutingOpen, state, "a fresh successful poll restores routing")
-		})
+	checker := &oauthObservationChecker{statuses: map[string]string{"secret-token-0": "failure", "secret-token-1": "failure"}}
+	env.quota.checkers["codex"] = checker
+	var previousNextCheck time.Time
+	for failure := 1; failure <= 2; failure++ {
+		env.poll(t)
+		stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
+		require.Equal(t, providerquotastatus.StatusExhausted, stored.Status, "a transient failure is not recovery")
+		require.False(t, stored.Ready)
+		require.Equal(t, "preserved account display", stored.QuotaData["display_marker"])
+		require.Equal(t, float64(1), stored.QuotaData["_quota_accounts_version"])
+		require.NotEmpty(t, stored.QuotaData["error_code"])
+		require.EqualValues(t, failure, stored.QuotaData["error_count"])
+		require.True(t, stored.NextCheckAt.After(time.Now()))
+		require.True(t, stored.NextCheckAt.After(previousNextCheck))
+		previousNextCheck = stored.NextCheckAt
+		rows := stored.QuotaData["_subscriptions"].([]any)
+		require.Len(t, rows, 2)
+		for _, raw := range rows {
+			row := raw.(map[string]any)
+			require.Equal(t, "unknown", row["status"])
+			require.Equal(t, provider_quota.APIKeyQuotaErrorCheckFailed, row["errorCode"])
+		}
+		cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
+		require.Equal(t, initial, cached, "current capacity survives failed observations unchanged")
+		state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
+		require.Equal(t, provider_quota.RoutingExhausted, state)
+		reloaded := &ProviderQuotaService{AbstractService: env.quota.AbstractService, SystemService: env.quota.SystemService}
+		reloaded.loadQuotaCache(env.ctx)
+		require.Equal(t, cached, reloaded.GetQuotaStatus(env.ctx, ch.ID), "the retained snapshot also survives restart")
 	}
+
+	checker.statuses["secret-token-0"] = "available"
+	checker.statuses["secret-token-1"] = "exhausted"
+	env.poll(t)
+	stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
+	require.Equal(t, providerquotastatus.StatusAvailable, stored.Status)
+	require.True(t, stored.Ready)
+	require.Equal(t, float64(1), stored.QuotaData["_quota_accounts_version"])
+	require.NotContains(t, stored.QuotaData, "error_count")
+	cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
+	require.NotNil(t, cached)
+	state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
+	require.Equal(t, provider_quota.RoutingOpen, state, "only a successful observation restores routing")
 }
 
 // oauthBlockedFailureChecker exposes a barrier for each selected account so the
@@ -552,16 +528,13 @@ func (c *oauthBlockedFailureChecker) CheckQuota(ctx context.Context, ch *ent.Cha
 	}
 }
 
-func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
+func TestOAuthQuota_IdentityChangeDiscardsStaleFailureRows(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		version any
-		trusted bool
 		replace bool
 	}{
-		{name: "legacy without version and replaced tokens", replace: true},
-		{name: "legacy invalid version and replaced tokens", version: "1", replace: true},
-		{name: "trusted exhausted survives unchanged identity transport failure", version: 1, trusted: true},
+		{name: "replaced tokens discard in-flight account rows", replace: true},
+		{name: "unchanged tokens retain fresh failure rows"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			env := setupQuotaKeyTestEnv(t)
@@ -569,22 +542,15 @@ func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
 			fixture, checks := oauthQuotaFixture("exhausted", "exhausted")
 			data := env.quota.aggregateOAuthQuotaData(fixture, "codex", checks, time.Now())
 			payload := env.quota.mergeLimitsIntoQuotaData(data)
-			delete(payload, "_quota_accounts_version")
-			if tt.version != nil {
-				payload["_quota_accounts_version"] = tt.version
-			}
-			payload["display_marker"] = "legacy display survives row cleanup"
+			payload["display_marker"] = "account display survives row cleanup"
 			_, err := env.client.ProviderQuotaStatus.Create().SetChannelID(ch.ID).
 				SetProviderType(providerquotastatus.ProviderTypeCodex).
 				SetStatus(providerquotastatus.StatusExhausted).SetReady(false).
 				SetNextCheckAt(time.Now()).SetQuotaData(payload).Save(env.ctx)
 			require.NoError(t, err)
 			env.quota.loadQuotaCache(env.ctx)
-			if tt.trusted {
-				require.NotNil(t, env.quota.GetQuotaStatus(env.ctx, ch.ID))
-			} else {
-				require.Nil(t, env.quota.GetQuotaStatus(env.ctx, ch.ID))
-			}
+			initial := env.quota.GetQuotaStatus(env.ctx, ch.ID)
+			require.NotNil(t, initial)
 
 			release := make(chan struct{})
 			blocked := &oauthBlockedFailureChecker{entered: make(chan string, 2), release: release}
@@ -637,15 +603,10 @@ func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
 			}
 			cancelPoll()
 
-			// These checks are deliberately non-fatal so the pre-fix run observes
-			// both the immediate cache leak and the independent database reload.
-			assertRoutingTrust := func(svc *ProviderQuotaService, label string) {
+			assertRetainedSnapshot := func(svc *ProviderQuotaService, label string) {
 				cached := svc.GetQuotaStatus(env.ctx, ch.ID)
-				if !tt.trusted {
-					assert.Nil(t, cached, "%s: row removal cannot make old capacity trustworthy", label)
-					return
-				}
 				if assert.NotNil(t, cached, label) {
+					assert.Equal(t, initial, cached, "%s: failed observations preserve the last valid capacity", label)
 					state, _ := provider_quota.EvaluateQuotaRouting(cached.Limits, cached.Status.String(), provider_quota.QuotaLimitTypeToken, time.Now())
 					assert.Equal(t, provider_quota.RoutingExhausted, state, label)
 				}
@@ -655,10 +616,10 @@ func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
 				stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
 				require.Equal(t, providerquotastatus.StatusExhausted, stored.Status)
 				require.False(t, stored.Ready)
-				require.Equal(t, "legacy display survives row cleanup", stored.QuotaData["display_marker"])
+				require.Equal(t, "account display survives row cleanup", stored.QuotaData["display_marker"])
 				require.EqualValues(t, failure, stored.QuotaData["error_count"])
 				require.NotEmpty(t, stored.QuotaData["error_code"])
-				require.Equal(t, tt.trusted, hasQuotaAccountEnvelope(stored.QuotaData), "failed observations never certify old capacity")
+				require.Equal(t, float64(1), stored.QuotaData["_quota_accounts_version"])
 				require.True(t, stored.NextCheckAt.After(time.Now()))
 				require.True(t, stored.NextCheckAt.After(previousNextCheck))
 				previousNextCheck = stored.NextCheckAt
@@ -674,10 +635,10 @@ func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
 						require.Equal(t, provider_quota.APIKeyQuotaErrorCheckFailed, row["errorCode"])
 					}
 				}
-				assertRoutingTrust(env.quota, fmt.Sprintf("failure %d immediate cache", failure))
+				assertRetainedSnapshot(env.quota, fmt.Sprintf("failure %d immediate cache", failure))
 				reloaded := &ProviderQuotaService{AbstractService: env.quota.AbstractService, SystemService: env.quota.SystemService}
 				reloaded.loadQuotaCache(env.ctx)
-				assertRoutingTrust(reloaded, fmt.Sprintf("failure %d persisted reload", failure))
+				assertRetainedSnapshot(reloaded, fmt.Sprintf("failure %d persisted reload", failure))
 				if failure == 1 {
 					statuses := make(map[string]string, 2)
 					for _, entry := range credentials.OAuths {
@@ -696,7 +657,7 @@ func TestOAuthQuota_LegacyIdentityChangeKeepsUntrustedProvenance(t *testing.T) {
 			env.poll(t)
 			stored := reloadOAuthQuotaChannel(t, env, ch.ID).Edges.ProviderQuotaStatus
 			require.Equal(t, providerquotastatus.StatusAvailable, stored.Status)
-			require.True(t, hasQuotaAccountEnvelope(stored.QuotaData))
+			require.Equal(t, float64(1), stored.QuotaData["_quota_accounts_version"])
 			require.NotContains(t, stored.QuotaData, "error_count")
 			cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
 			require.NotNil(t, cached)

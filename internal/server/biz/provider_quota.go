@@ -622,17 +622,11 @@ func (svc *ProviderQuotaService) loadQuotaCache(ctx context.Context) {
 	}
 
 	for _, r := range records {
-		if quotaRoutingDataUntrusted(r.QuotaData) {
-			// Old snapshots contain one display account's limits and no disable
-			// ownership. Keep them readable in the UI, but wait for a fresh poll
-			// before applying their capacity to routing.
-			continue
-		}
 		svc.quotaCache.Store(r.ChannelID, &QuotaChannelStatus{
 			ProviderType:    r.ProviderType.String(),
 			Status:          r.Status,
 			Ready:           r.Ready,
-			Limits:          cloneLimits(extractQuotaCacheLimits(r.QuotaData)),
+			Limits:          cloneLimits(extractLimitsFromQuotaData(r.QuotaData)),
 			LastKnownStatus: lastKnownQuotaStatusFromEntry(r.Status, r.QuotaData),
 		})
 	}
@@ -1681,11 +1675,6 @@ func (svc *ProviderQuotaService) saveQuotaError(
 			"error_code":  errorCode,
 			"error_count": failures,
 		})
-		if quotaRoutingDataUntrusted(existingData) {
-			// Capture provenance before identity cleanup removes account rows.
-			// Persist it so a restart or another failed poll cannot trust old capacity.
-			merged["_quota_accounts_untrusted"] = true
-		}
 		delete(merged, "error")
 		if accounts != nil {
 			// Replace the account detail rows with the fresh failure rows; the
@@ -1707,14 +1696,7 @@ func (svc *ProviderQuotaService) saveQuotaError(
 			return
 		}
 
-		if quotaRoutingDataUntrusted(merged) {
-			// Failed observations cannot certify legacy capacity that loadQuotaCache
-			// rejects. Keep its display/error ledger, but leave routing unobserved.
-			svc.quotaCache.Delete(ch.ID)
-			return
-		}
-
-		existingLimits := extractQuotaCacheLimits(existing.QuotaData)
+		existingLimits := extractLimitsFromQuotaData(existing.QuotaData)
 		svc.updateQuotaCache(ch.ID, providerType, existing.Status, existing.Ready, lastKnownQuotaStatusFromEntry(existing.Status, merged), existingLimits)
 
 		return
@@ -2057,15 +2039,4 @@ func extractLimitsFromQuotaData(data map[string]any) []provider_quota.QuotaLimit
 	}
 
 	return limits
-}
-
-func extractQuotaCacheLimits(data map[string]any) []provider_quota.QuotaLimitStatus {
-	// Only the versioned account envelope carries real channel routing limits.
-	// Older subscription snapshots contain a representative display account and
-	// remain readable without applying its windows as the entire channel capacity.
-	if quotaRoutingDataUntrusted(data) {
-		return nil
-	}
-
-	return extractLimitsFromQuotaData(data)
 }
