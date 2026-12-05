@@ -525,5 +525,6 @@ func maybeEvaluateChannelAPIKeyRulesOnFailure(
 		apiKey,
 		ExtractErrorCode(rawErr),
 		extractErrorMessageForMatching(rawErr),
+		channel,
 	)
 }

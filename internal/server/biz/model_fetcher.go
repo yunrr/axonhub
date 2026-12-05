@@ -425,17 +425,15 @@ func firstStoredModelFetchAPIKey(ch *ent.Channel) string {
 }
 
 // channelHasStoredCredentials reports whether the channel carries any credential
-// at all. Such a credential must never be sent to a changed endpoint.
+// at all. Such a credential must never be sent to a changed endpoint. It shares
+// the single membership judgment with request construction so discovery cannot
+// treat a GCP-, Azure- or service-account-authenticated channel as anonymous.
 func channelHasStoredCredentials(ch *ent.Channel) bool {
 	if ch == nil {
 		return false
 	}
 
-	return ch.Credentials.APIKey != "" ||
-		len(ch.Credentials.APIKeys) > 0 ||
-		ch.Credentials.OAuth != nil ||
-		len(ch.Credentials.OAuths) > 0 ||
-		len(ch.Credentials.VertexAPIKeys) > 0
+	return ch.Credentials.HasAnyCredential()
 }
 
 func (f *ModelFetcher) FetchModels(ctx context.Context, input FetchModelsInput) (*FetchModelsResult, error) {

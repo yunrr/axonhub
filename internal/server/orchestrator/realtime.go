@@ -265,9 +265,10 @@ func newRealtimePerformanceRecord(target *RealtimeTarget, started time.Time, fir
 		started = time.Now()
 	}
 	perf := &biz.PerformanceRecord{
-		ChannelID: target.Channel.ID,
-		StartTime: started,
-		Stream:    true,
+		ChannelID:          target.Channel.ID,
+		CredentialSnapshot: target.Channel,
+		StartTime:          started,
+		Stream:             true,
 	}
 	if firstOutput != nil && !firstOutput.IsZero() {
 		ts := *firstOutput
@@ -1076,7 +1077,7 @@ func (c *RealtimeConversation) finishResponse(data []byte, id string) error {
 	metrics.Metrics.RealtimeUsage(billingCtx, usage, response.firstOutput)
 	status := realtimeResponseStatus(data)
 	if status == request.StatusCompleted && c.credential != "" {
-		c.service.Channels.RecordRealtimeCredentialSuccess(c.target.Channel.ID, c.credential)
+		c.service.Channels.RecordRealtimeCredentialSuccess(c.target.Channel.ID, c.credential, c.target.Channel)
 	}
 	summary := c.withPriceAudit(map[string]any{"response_id": id, "usage": usage, "realtime": true, "usage_confirmed": true, "upstream_model": c.target.Model, "upstream_format": c.target.APIFormat})
 	if status == request.StatusFailed {

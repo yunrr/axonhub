@@ -69,7 +69,7 @@ test('Bailian exposes native Responses with the officially documented fully comp
   );
   assert.match(providersConfig, /bailian:\s*{[\s\S]*channelTypes:\s*\[\s*'bailian',\s*'bailian_anthropic',\s*'bailian_responses'\s*\]/);
 
-  const configBlock = channelsConfig.match(/bailian_responses:\s*{([\s\S]*?)\n  },\n  bailian_anthropic:/)?.[1] ?? '';
+  const configBlock = channelsConfig.match(/bailian_responses:\s*{([\s\S]*?)\r?\n  },\r?\n  bailian_anthropic:/)?.[1] ?? '';
   const modelsBlock = configBlock.match(/defaultModels:\s*\[([\s\S]*?)\]/)?.[1] ?? '';
   const models = [...modelsBlock.matchAll(/'([^']+)'/g)].map((match) => match[1]);
   assert.deepEqual(models, [

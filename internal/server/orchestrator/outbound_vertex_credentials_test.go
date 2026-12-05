@@ -58,6 +58,7 @@ func TestVertexTokenFailureAttributedWithoutUpstreamExecution(t *testing.T) {
 			if tc.attributed {
 				require.NotSame(t, previous, state.Perf)
 				require.Equal(t, 27, state.Perf.ChannelID)
+				require.Same(t, state.CurrentCandidate.Channel, state.Perf.CredentialSnapshot)
 				require.Equal(t, "vertex-sa:synthetic", state.Perf.APIKey)
 				require.Equal(t, 500, state.Perf.ResponseStatusCode)
 				require.False(t, state.Perf.Success)

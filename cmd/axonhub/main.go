@@ -26,14 +26,20 @@ import (
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/metrics"
 	"github.com/looplj/axonhub/internal/server"
-	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/internal/server/middleware"
+	"github.com/looplj/axonhub/internal/server/orchestrator"
 	"github.com/looplj/axonhub/llm/transformer/antigravity"
 )
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "template-audit":
+			if err := orchestrator.RunTemplateAuditCommand(os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "reload":
 			handleReload()
 			return
@@ -98,7 +104,7 @@ func startServer() {
 				},
 			})
 		}),
-		fx.Invoke(func(lc fx.Lifecycle, server *server.Server, provider *sdk.MeterProvider, ent *ent.Client, requestSvc *biz.RequestService) {
+		fx.Invoke(func(lc fx.Lifecycle, server *server.Server, provider *sdk.MeterProvider, ent *ent.Client) {
 			lc.Append(fx.Hook{
 				OnStart: func(ctx context.Context) error {
 					if provider != nil {
@@ -117,16 +123,6 @@ func startServer() {
 			})
 			lc.Append(fx.Hook{
 				OnStart: func(ctx context.Context) error {
-					// Run cleanup asynchronously with timeout to avoid blocking startup
-					go func() {
-						cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second) //nolint:gosec // intentional detached context
-						defer cancel()
-
-						if err := requestSvc.ClearStaleProcessingOnStartup(cleanupCtx); err != nil {
-							log.Warn(context.Background(), "failed to cancel stale processing records on startup", log.Cause(err))
-						}
-					}()
-
 					go func() {
 						err := server.Run()
 						if err != nil {
@@ -357,6 +353,7 @@ func showHelp() {
 	fmt.Println("  axonhub config preview     Preview configuration")
 	fmt.Println("  axonhub config validate    Validate configuration")
 	fmt.Println("  axonhub config get <key>   Get a specific config value")
+	fmt.Println("  axonhub template-audit --input <file.json> [--preview]  Audit local templates without database access")
 	fmt.Println("  axonhub version            Show version")
 	fmt.Println("  axonhub help               Show this help message")
 	fmt.Println("")

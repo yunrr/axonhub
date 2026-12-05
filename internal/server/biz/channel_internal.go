@@ -3,12 +3,12 @@ package biz
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/log"
+	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/pkg/xtime"
 	"github.com/looplj/axonhub/llm/oauth"
 )
@@ -65,27 +65,13 @@ func (svc *ChannelService) onCacheRefreshed(ctx context.Context, current []*Chan
 }
 
 func (svc *ChannelService) onTokenRefreshed(ch *ent.Channel) func(ctx context.Context, refreshed *oauth.OAuthCredentials) error {
-	snapshot := *ch
-	var mu sync.Mutex
-	return func(ctx context.Context, refreshed *oauth.OAuthCredentials) error {
-		mu.Lock()
-		defer mu.Unlock()
-		// The channel was authorized before constructing the provider. Persist only
-		// its refreshed credentials as a host operation, preserving the caller's client.
-		_, err := authz.RunAsHost(ctx, svc.entFromContext(ctx), "channel-refresh-credentials", func(hostCtx context.Context) (struct{}, error) {
-			return struct{}{}, svc.refreshOAuthToken(hostCtx, &snapshot, refreshed)
-		})
-		return err
-	}
+	return svc.oauthRefreshCallback(ch, objects.OAuthCredentialRef)
 }
 
-// onOAuthEntryRefreshed persists a refreshed token back into the named OAuth
-// credential entry identified by ref.
+// onOAuthEntryRefreshed shares the legacy persistence coordinator and owns a
+// private, serialized snapshot for this entry's refresh chain.
 func (svc *ChannelService) onOAuthEntryRefreshed(ch *ent.Channel, ref string) func(ctx context.Context, refreshed *oauth.OAuthCredentials) error {
-	return func(ctx context.Context, refreshed *oauth.OAuthCredentials) error {
-		ctx = authz.WithSystemBypass(ctx, "channel-refresh-oauth-entry")
-		return svc.refreshOAuthCredentialEntry(ctx, ch, ref, refreshed)
-	}
+	return svc.oauthRefreshCallback(ch, ref)
 }
 
 func (svc *ChannelService) initChannelPerformances(ctx context.Context) {

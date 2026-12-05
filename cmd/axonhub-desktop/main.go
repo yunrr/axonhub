@@ -154,7 +154,7 @@ func startServer() (desktopServer, *serverStop, error) {
 			}),
 			conf.Module,
 			fx.Provide(metrics.NewProvider),
-			fx.Invoke(func(lc fx.Lifecycle, srv *server.Server, provider *sdk.MeterProvider, client *ent.Client, requestSvc *biz.RequestService, projectSvc *biz.ProjectService) {
+			fx.Invoke(func(lc fx.Lifecycle, srv *server.Server, provider *sdk.MeterProvider, client *ent.Client, projectSvc *biz.ProjectService) {
 				lc.Append(fx.Hook{
 					OnStart: func(ctx context.Context) error {
 						// Returning an error from OnStart makes fx exit the
@@ -173,14 +173,6 @@ func startServer() (desktopServer, *serverStop, error) {
 								return err
 							}
 						}
-						go func() {
-							defer recoverLog("cancel stale processing")
-							cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-							defer cleanupCancel()
-							if err := requestSvc.ClearStaleProcessingOnStartup(cleanupCtx); err != nil {
-								log.Warn(context.Background(), "failed to cancel stale processing records on startup", log.Cause(err))
-							}
-						}()
 						listenErr := make(chan error, 1)
 						go func() {
 							defer recoverLog("http server")

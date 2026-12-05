@@ -41,6 +41,9 @@ type RenderContext struct {
 
 var overrideTemplateFuncs = template.FuncMap{
 	"lower": strings.ToLower,
+	// Explicit migration target for legacy value-first contains calls. The
+	// upstream contains function below always remains substring-first.
+	"containsValue": strings.Contains,
 	// match keeps the value-first order that earlier templates were written
 	// with; regexMatch is the pipeline-friendly equivalent for new templates.
 	"match": func(value, pattern string) (bool, error) {

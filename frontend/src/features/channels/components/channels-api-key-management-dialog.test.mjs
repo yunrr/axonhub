@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
+import { loadChannelSchema } from '../data/load-channel-schema.mjs';
+
+await loadChannelSchema();
+const oauthURL = new URL('../data/oauth-entries.ts', import.meta.url).href;
+const resolver = registerHooks({ resolve(specifier, context, next) {
+  return context.parentURL === oauthURL && specifier === './schema'
+    ? { url: new URL('../data/schema.ts', import.meta.url).href, shortCircuit: true } : next(specifier, context);
+} });
+const oauth = await import(oauthURL);
+resolver.deregister();
 
 // Execute the shipped component with controlled hooks and mutation boundaries. The
 // returned JSX tree retains its real event handlers and status/count computations.
@@ -46,6 +57,7 @@ function manager() {
     'react-i18next': { useTranslation: () => ({ t: (key) => key }) },
     '../context/channels-context': { useChannels: () => ({ currentRow, setOpen() {} }) },
     '../data/channels': data,
+    '../data/oauth-entries': oauth,
     '../data/vertex-service-account': {
       getVertexServiceAccountIdentity: () => ({ clientEmail: 'synthetic@example.invalid' }),
       maskVertexCredentialRef: () => 'masked',

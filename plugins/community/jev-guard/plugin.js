@@ -6,19 +6,21 @@ import {
   apiKeyOf,
   billableText,
   blockMessage,
-  buildBridgeRequest,
-  buildOpenAIRequest,
-  buildRequest,
   decide,
-  errorDetail,
   excerptOf,
   extractText,
   fitText,
+  readPolicy,
+} from "./lib/screen.js";
+import {
+  buildBridgeRequest,
+  buildOpenAIRequest,
+  buildRequest,
+  errorDetail,
   readBridgeJudgment,
   readJudgment,
   readOpenAIJudgment,
-  readPolicy,
-} from "./lib/screen.js";
+} from "./lib/codec.js";
 
 const skipped = {};
 
@@ -88,8 +90,9 @@ async function judge(req, ctx, policy) {
   if (status < 200 || status >= 300) {
     // A rejected request is almost always a configuration problem (wrong endpoint,
     // model, or a field the server refuses). Keeping the body is what makes that
-    // diagnosable from the block log instead of guessing.
-    return unavailable(policy, "http_" + status, errorDetail(response && response.body));
+    // diagnosable from the block log instead of guessing. It is redacted against the
+    // configured key and the usual authorization shapes first.
+    return unavailable(policy, "http_" + status, errorDetail(response && response.body, key));
   }
   let payload;
   try {

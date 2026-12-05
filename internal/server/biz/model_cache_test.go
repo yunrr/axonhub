@@ -10,6 +10,9 @@ package biz
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,7 +25,111 @@ import (
 	"github.com/looplj/axonhub/internal/ent/intercept"
 	"github.com/looplj/axonhub/internal/ent/model"
 	"github.com/looplj/axonhub/internal/objects"
+	"github.com/looplj/axonhub/internal/pkg/xcache"
 )
+
+// Counts actual SELECT statements at the Ent SQL driver's logging boundary.
+// SQL text and arguments are discarded; only the count is retained.
+func TestModelCacheBatchColdMissOneSQL(t *testing.T) {
+	var reads atomic.Int32
+	client := enttest.Open(t, "sqlite3", "file:model-cache-batch?mode=memory&cache=shared&_fk=0",
+		enttest.WithOptions(ent.Debug(), ent.Log(func(args ...any) {
+			if len(args) > 0 {
+				message, _ := args[0].(string)
+				if strings.Contains(message, "query=SELECT") {
+					reads.Add(1)
+				}
+			}
+		})))
+	defer client.Close()
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	ids := []string{"", "missing", "missing"}
+	for i := range 24 {
+		id := fmt.Sprintf("batch-%d", i)
+		createReasoningEffortModel(t, client, ctx, id, []string{"low"}, model.StatusEnabled)
+		ids = append(ids, id, id)
+	}
+	cache := NewModelCacheService(ModelCacheServiceParams{Ent: client})
+	defer cache.Stop()
+	cache.cache.Stop() // Keep hooks, disable background SQL and self notifications.
+	svc := NewModelService(ModelServiceParams{Ent: client, ModelCache: cache})
+	for _, id := range ids {
+		cache.cache.Invalidate(id)
+	}
+	reads.Store(0)
+	efforts, err := svc.GetModelReasoningEfforts(ctx, ids...)
+	require.NoError(t, err)
+	require.Len(t, efforts, 24)
+	for _, levels := range efforts {
+		require.Equal(t, []string{"low"}, levels)
+	}
+	require.EqualValues(t, 1, reads.Load(), "all cold misses must use exactly one SQL SELECT")
+
+	// Repeating the exact full batch, including missing IDs, must be zero SQL.
+	reads.Store(0)
+	repeated, err := svc.GetModelReasoningEfforts(ctx, ids...)
+	require.NoError(t, err)
+	require.Equal(t, efforts, repeated)
+	require.Zero(t, reads.Load(), "both positive and negative cold results must be cached")
+	reordered := slices.Clone(ids)
+	slices.Reverse(reordered)
+	_, err = svc.GetModelReasoningEfforts(ctx, reordered...)
+	require.NoError(t, err)
+	require.Zero(t, reads.Load(), "reordering/duplicate IDs must not cause another query")
+
+	// A mixed batch must query only the invalidated keys, once, then be hot again.
+	cache.cache.Invalidate("batch-1")
+	cache.cache.Invalidate("missing")
+	_, err = svc.GetModelReasoningEfforts(ctx, ids...)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, reads.Load())
+	reads.Store(0)
+	_, err = svc.GetModelReasoningEfforts(ctx, ids...)
+	require.NoError(t, err)
+	require.Zero(t, reads.Load())
+	// Verify the real suffix shape with a hot base and absent complete name.
+	_, err = svc.GetModelReasoningEfforts(ctx, "batch-0-high", "batch-0")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, reads.Load())
+	reads.Store(0)
+	for range 3 {
+		levels, err := svc.GetModelReasoningEfforts(ctx, "batch-0-high", "batch-0")
+		require.NoError(t, err)
+		require.NotContains(t, levels, "batch-0-high")
+		require.Equal(t, []string{"low"}, levels["batch-0"])
+	}
+	require.Zero(t, reads.Load(), "hot base plus negative complete name must cost zero SQL")
+	_, err = svc.GetModelReasoningEfforts(ctx, "", "")
+	require.NoError(t, err)
+	require.Zero(t, reads.Load(), "empty IDs must not trigger SQL")
+}
+
+func TestModelCacheBatchErrorsAndRecovery(t *testing.T) {
+	svc, client, ctx := setupTestModelService(t, xcache.Config{})
+	createReasoningEffortModel(t, client, ctx, "hot", []string{"low"}, model.StatusEnabled)
+	createReasoningEffortModel(t, client, ctx, "cold", []string{"high"}, model.StatusEnabled)
+	warmReasoningModel(t, svc, ctx, "hot")
+	failure := errors.New("batch query failed")
+	fail := true
+	client.Model.Intercept(intercept.Func(func(context.Context, intercept.Query) error {
+		if fail {
+			return failure
+		}
+		return nil
+	}))
+	result, err := svc.GetModelReasoningEfforts(ctx, "hot", "cold")
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, result, "a failed batch must not return a misleading partial result")
+	fail = false
+	result, err = svc.GetModelReasoningEfforts(ctx, "hot", "cold")
+	require.NoError(t, err)
+	require.Equal(t, []string{"high"}, result["cold"], "failed loads must not poison future reads")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	result, err = svc.GetModelReasoningEfforts(canceled, "hot")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, result)
+}
 
 func TestModelCacheReadsWithoutSQL(t *testing.T) {
 	client := enttest.NewEntClient(t, "sqlite3", "file:model-cache-reads?mode=memory&cache=shared&_fk=0")

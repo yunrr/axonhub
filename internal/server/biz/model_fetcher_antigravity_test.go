@@ -41,6 +41,8 @@ func TestFetchModelsAntigravityOAuthOnlyChannel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := enttest.NewEntClient(t, "sqlite3", "file:antigravity_catalog_oauth_only?mode=memory&_fk=0")
 			defer client.Close()
+			svc := NewChannelServiceForTest(client)
+			defer svc.Stop()
 			ctx := authz.WithSystemBypass(t.Context(), "test")
 			expiresAt := time.Now().Add(time.Hour).UTC()
 			if tc.expired {
@@ -68,7 +70,7 @@ func TestFetchModelsAntigravityOAuthOnlyChannel(t *testing.T) {
 				require.Equal(t, "Bearer "+accessToken, r.Header.Get("Authorization"))
 				return antigravityCatalogResponse(r, 200, `{"models":{"oauth-account-model":{}}}`), nil
 			})
-			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), &ChannelService{AbstractService: &AbstractService{db: client}})
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), svc)
 			input := FetchModelsInput{ChannelType: "antigravity", BaseURL: ch.BaseURL, ChannelID: &ch.ID}
 			result, err := fetcher.FetchModels(ctx, input)
 			require.NoError(t, err)
@@ -95,6 +97,8 @@ func TestFetchModelsAntigravitySavedCredentialsAndRefreshPersistence(t *testing.
 		t.Run(caller, func(t *testing.T) {
 			client := enttest.NewEntClient(t, "sqlite3", "file:antigravity_catalog_persistence?mode=memory&_fk=0")
 			defer client.Close()
+			svc := NewChannelServiceForTest(client)
+			defer svc.Stop()
 			ctx := authz.WithSystemBypass(context.Background(), "test")
 			requestCtx := ctx
 			if caller == "plugin" {
@@ -129,7 +133,7 @@ func TestFetchModelsAntigravitySavedCredentialsAndRefreshPersistence(t *testing.
 				require.Equal(t, "stored-project", body["project"])
 				return antigravityCatalogResponse(r, 200, `{"models":{"new-account-model":{}}}`), nil
 			})
-			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), &ChannelService{AbstractService: &AbstractService{db: client}})
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), svc)
 			input := FetchModelsInput{ChannelType: "antigravity", BaseURL: ch.BaseURL, ChannelID: &ch.ID}
 			for range 2 {
 				result, err := fetcher.FetchModels(requestCtx, input)
@@ -261,6 +265,8 @@ func TestFetchModelsAntigravityMismatchedSavedOAuth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client := enttest.NewEntClient(t, "sqlite3", "file:antigravity_catalog_mismatch?mode=memory&_fk=0")
 			defer client.Close()
+			svc := NewChannelServiceForTest(client)
+			defer svc.Stop()
 			ctx := authz.WithSystemBypass(t.Context(), "test")
 			original := objects.ChannelCredentials{
 				APIKey: "new-refresh|new-project",
@@ -286,7 +292,7 @@ func TestFetchModelsAntigravityMismatchedSavedOAuth(t *testing.T) {
 				require.Equal(t, "new-project", body["project"])
 				return antigravityCatalogResponse(r, 200, `{"models":{"new-account-model":{}}}`), nil
 			})
-			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), &ChannelService{AbstractService: &AbstractService{db: client}})
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: transport}), svc)
 			result, err := fetcher.FetchModels(ctx, FetchModelsInput{ChannelType: "antigravity", BaseURL: ch.BaseURL, ChannelID: &ch.ID})
 			require.NoError(t, err)
 			require.Nil(t, result.Error)

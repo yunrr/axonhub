@@ -16,6 +16,23 @@ import (
 	"github.com/looplj/axonhub/llm/httpclient"
 )
 
+func TestPerformanceRecording_CarriesOriginalSnapshotPerAttempt(t *testing.T) {
+	old := &biz.Channel{Channel: &ent.Channel{ID: 73, BaseURL: "https://old.invalid"}}
+	current := &biz.Channel{Channel: &ent.Channel{ID: 73, BaseURL: "https://new.invalid"}}
+	state := &PersistenceState{CurrentCandidate: &ChannelModelsCandidate{Channel: old}}
+	middleware := &performanceRecording{outbound: &PersistentOutboundTransformer{state: state}}
+	_, err := middleware.OnOutboundRawRequest(t.Context(), &httpclient.Request{})
+	require.NoError(t, err)
+	first := state.Perf
+	require.Same(t, old, first.CredentialSnapshot)
+	state.CurrentCandidate.Channel = current
+	_, err = middleware.OnOutboundRawRequest(t.Context(), &httpclient.Request{})
+	require.NoError(t, err)
+	require.NotSame(t, first, state.Perf)
+	require.Same(t, old, first.CredentialSnapshot)
+	require.Same(t, current, state.Perf.CredentialSnapshot)
+}
+
 func TestExtractErrorMessageForMatchingCapsResponseBody(t *testing.T) {
 	body := []byte(strings.Repeat("x", errorMatchBodyLimit+1024))
 	err := &httpclient.Error{StatusCode: 500, Body: body}

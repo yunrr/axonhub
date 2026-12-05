@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -34,7 +35,8 @@ func (svc *ChannelService) markChannelUnavailable(
 	actualCount int,
 	expiresAt *time.Time,
 	reason string,
-) {
+	feedbacks ...*PerformanceRecord,
+) bool {
 	ctx, cancel := xcontext.DetachWithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -53,6 +55,13 @@ func (svc *ChannelService) markChannelUnavailable(
 		SetStatus(channel.StatusDisabled).
 		SetErrorMessage(reason).
 		SetAutoDisabledAt(time.Now())
+	if len(feedbacks) > 0 && feedbacks[0] != nil && feedbacks[0].CredentialSnapshot != nil {
+		row, err := svc.readCredentialFeedbackRow(ctx, feedbacks[0])
+		if err != nil {
+			return false
+		}
+		update.Where(row.predicates()...)
+	}
 	if expiresAt != nil {
 		update.SetAutoDisableExpiresAt(*expiresAt)
 	} else {
@@ -67,7 +76,7 @@ func (svc *ChannelService) markChannelUnavailable(
 			log.Cause(err),
 		)
 
-		return
+		return false
 	}
 
 	if affected == 0 {
@@ -86,7 +95,7 @@ func (svc *ChannelService) markChannelUnavailable(
 			)
 		}
 
-		return
+		return false
 	}
 
 	log.Warn(ctx, "Channel disabled due to unrecoverable error",
@@ -127,6 +136,7 @@ func (svc *ChannelService) markChannelUnavailable(
 
 	// Also notify other instances via the watcher for cross-instance cache invalidation.
 	svc.asyncReloadChannels()
+	return true
 }
 
 func (svc *ChannelService) asyncNotifyChannelAutoDisabled(ctx context.Context, event ChannelAutoDisabledEvent) {
@@ -146,23 +156,30 @@ func (svc *ChannelService) asyncNotifyChannelAutoDisabled(ctx context.Context, e
 // EvaluateAPIKeyRulesForFailure evaluates auto-disable rules for a failure that
 // was persisted outside the normal performance middleware path. Empty API keys
 // stay on RecordPerformance; this bypass exists only for keyed failures.
+// The originating attempt snapshot is required, just as on RecordPerformance.
 func (svc *ChannelService) EvaluateAPIKeyRulesForFailure(
 	ctx context.Context,
 	channelID int,
 	apiKey string,
 	responseStatusCode int,
 	errorMessage string,
+	snapshot *Channel,
 ) bool {
 	if channelID == 0 || apiKey == "" {
 		return false
 	}
 
-	_, acted := svc.evaluateAutoDisableForFailure(ctx, &PerformanceRecord{
+	perf := &PerformanceRecord{
 		ChannelID:          channelID,
+		CredentialSnapshot: snapshot,
 		APIKey:             apiKey,
 		ResponseStatusCode: responseStatusCode,
 		ErrorMessage:       errorMessage,
-	})
+	}
+	if !svc.currentCredentialFeedback(perf) {
+		return false
+	}
+	_, acted := svc.evaluateAutoDisableForFailure(ctx, perf)
 	return acted
 }
 
@@ -213,6 +230,11 @@ func (svc *ChannelService) evaluateRules(
 		return false, false
 	}
 
+	if perf.CredentialSnapshot != nil {
+		if _, err := svc.readCredentialFeedbackRow(ctx, perf); err != nil {
+			return false, false
+		}
+	}
 	for ruleIndex, rule := range rules {
 		if !matchesAPIKeyRule(rule, perf) {
 			continue
@@ -224,6 +246,10 @@ func (svc *ChannelService) evaluateRules(
 		const countKey = 0
 
 		svc.apiKeyErrorCountsLock.Lock()
+		if perf.CredentialSnapshot != nil && !svc.credentialFeedbackCurrentLocked(perf) {
+			svc.apiKeyErrorCountsLock.Unlock()
+			return false, false
+		}
 		if svc.apiKeyErrorCounts[perf.ChannelID] == nil {
 			svc.apiKeyErrorCounts[perf.ChannelID] = make(map[string]map[int]int)
 		}
@@ -249,10 +275,19 @@ func (svc *ChannelService) evaluateRules(
 
 		if shouldAct {
 			actionSucceeded := svc.executeMatchedRuleAction(ctx, perf, rule, count)
+			restoreAllowed := true
+			if !actionSucceeded && perf.CredentialSnapshot != nil {
+				_, err := svc.readCredentialFeedbackRow(ctx, perf)
+				restoreAllowed = !errors.Is(err, errStaleCredentialFeedback)
+			}
 			svc.apiKeyErrorCountsLock.Lock()
+			if perf.CredentialSnapshot != nil && !svc.credentialFeedbackCurrentLocked(perf) {
+				svc.apiKeyErrorCountsLock.Unlock()
+				return true, actionSucceeded
+			}
 			if streakReset, stillClaimed := svc.apiKeyRuleActionsInFlight[perf.ChannelID][ruleKey]; stillClaimed {
 				delete(svc.apiKeyRuleActionsInFlight[perf.ChannelID], ruleKey)
-				if !actionSucceeded && !streakReset {
+				if !actionSucceeded && !streakReset && restoreAllowed {
 					if svc.apiKeyErrorCounts[perf.ChannelID] == nil {
 						svc.apiKeyErrorCounts[perf.ChannelID] = make(map[string]map[int]int)
 					}
@@ -275,9 +310,15 @@ func (svc *ChannelService) evaluateRules(
 	return false, false
 }
 
-func (svc *ChannelService) clearAutoDisableCountsOnSuccess(perf *PerformanceRecord) {
+func (svc *ChannelService) clearAutoDisableCountsOnSuccess(ctx context.Context, perf *PerformanceRecord) bool {
+	if _, err := svc.readCredentialFeedbackRow(ctx, perf); err != nil {
+		return false
+	}
 	svc.apiKeyErrorCountsLock.Lock()
 	defer svc.apiKeyErrorCountsLock.Unlock()
+	if !svc.credentialFeedbackCurrentLocked(perf) {
+		return false
+	}
 
 	identity := autoDisableCounterIdentity(perf)
 	prefix := identity + ":"
@@ -291,6 +332,7 @@ func (svc *ChannelService) clearAutoDisableCountsOnSuccess(perf *PerformanceReco
 			svc.apiKeyRuleActionsInFlight[perf.ChannelID][key] = true
 		}
 	}
+	return true
 }
 
 func autoDisableCounterIdentity(perf *PerformanceRecord) string {
@@ -414,6 +456,13 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 	count int,
 ) bool {
 	reason := fmt.Sprintf("Disabled by auto-disable rule after %d consecutive errors", count)
+	var feedback *PerformanceRecord
+	if perf.CredentialSnapshot != nil {
+		feedback = perf
+	}
+	disable := func(expiresAt ...*time.Time) error {
+		return svc.disableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason, feedback, expiresAt...)
+	}
 
 	action := rule.Action
 
@@ -442,7 +491,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 		reason = fmt.Sprintf("Disabled until %s by auto-disable rule after %d consecutive errors",
 			expiresAt.Format(time.RFC3339), count)
 
-		if err := svc.DisableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason, &expiresAt); err != nil {
+		if err := disable(&expiresAt); err != nil {
 			log.Error(ctx, "Failed to disable API key until cron occurrence",
 				log.Int("channel_id", perf.ChannelID),
 				log.Cause(err),
@@ -456,7 +505,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 	case objects.APIKeyAutoDisableActionPermanent:
 		// No expiry, so the cleanup task never revives it: the credential stays on
 		// the channel until an operator re-enables it.
-		if err := svc.DisableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason); err != nil {
+		if err := disable(); err != nil {
 			log.Error(ctx, "Failed to permanently disable API key by auto-disable rule",
 				log.Int("channel_id", perf.ChannelID),
 				log.Cause(err),
@@ -468,7 +517,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 		return true
 
 	case objects.APIKeyAutoDisableActionPermanentDelete:
-		if err := svc.DisableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason); err != nil {
+		if err := disable(); err != nil {
 			log.Error(ctx, "Failed to permanently disable API key by auto-disable rule",
 				log.Int("channel_id", perf.ChannelID),
 				log.Cause(err),
@@ -477,7 +526,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 			return false
 		}
 
-		result, err := svc.DeleteDisabledAPIKeys(ctx, perf.ChannelID, []string{perf.APIKey})
+		result, err := svc.deleteDisabledAPIKeys(ctx, perf.ChannelID, []string{perf.APIKey}, feedback)
 		if err != nil {
 			log.Error(ctx, "Failed to delete API key disabled by auto-disable rule",
 				log.Int("channel_id", perf.ChannelID),
@@ -491,7 +540,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 		// permanently disabled when deletion cannot remove it, otherwise the
 		// delete helper would make the rule a no-op by re-enabling the channel.
 		if result.Message == "ONE_KEY_PRESERVED" {
-			if err := svc.DisableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason); err != nil {
+			if err := disable(); err != nil {
 				log.Error(ctx, "Failed to keep preserved API key disabled by auto-disable rule",
 					log.Int("channel_id", perf.ChannelID),
 					log.Cause(err),
@@ -511,7 +560,7 @@ func (svc *ChannelService) executeAPIKeyRuleAction(
 		reason = fmt.Sprintf("Temporarily disabled for %d minutes by auto-disable rule after %d consecutive errors", *rule.DisableDurationMinutes, count)
 	}
 
-	if err := svc.DisableAPIKey(ctx, perf.ChannelID, perf.APIKey, perf.ResponseStatusCode, reason, expiresAt); err != nil {
+	if err := disable(expiresAt); err != nil {
 		log.Error(ctx, "Failed to temporarily disable API key by auto-disable rule",
 			log.Int("channel_id", perf.ChannelID),
 			log.Cause(err),
@@ -560,6 +609,5 @@ func (svc *ChannelService) executeChannelRuleAction(
 		}
 	}
 
-	svc.markChannelUnavailable(ctx, perf.ChannelID, perf.ResponseStatusCode, max(rule.Times, 1), count, expiresAt, reason)
-	return true
+	return svc.markChannelUnavailable(ctx, perf.ChannelID, perf.ResponseStatusCode, max(rule.Times, 1), count, expiresAt, reason, perf)
 }

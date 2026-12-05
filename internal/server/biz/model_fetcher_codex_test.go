@@ -362,6 +362,8 @@ func TestModelFetcher_CodexCatalogNamedOAuthEntries(t *testing.T) {
 			ctx := authz.WithSystemBypass(t.Context(), "test-model-fetch")
 			db := enttest.NewEntClient(t, "sqlite3", "file:"+url.QueryEscape(t.Name())+"?mode=memory&_fk=0")
 			defer db.Close()
+			svc := NewChannelServiceForTest(db)
+			defer svc.Stop()
 
 			credentials := objects.ChannelCredentials{OAuths: []objects.NamedOAuthCredentials{{
 				ID:   "sub-1",
@@ -391,7 +393,8 @@ func TestModelFetcher_CodexCatalogNamedOAuthEntries(t *testing.T) {
 				body := `{"models":[{"slug":"entry-model","visibility":"list"}]}`
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})})
-			fetcher := NewModelFetcher(client, &ChannelService{AbstractService: &AbstractService{db: db}, httpClient: client})
+			svc.httpClient = client
+			fetcher := NewModelFetcher(client, svc)
 			result, err := fetcher.FetchModels(ctx, FetchModelsInput{
 				ChannelType: channel.TypeCodex.String(), BaseURL: ch.BaseURL, ChannelID: &ch.ID,
 			})

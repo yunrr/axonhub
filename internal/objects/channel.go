@@ -580,6 +580,63 @@ func (c *ChannelCredentials) GetAllAPIKeys() []string {
 	return keys
 }
 
+// IsEmptyGCPCredential reports whether a GCP credential carries no data at all.
+// The channel form persists an all-blank object for ordinary channels, so a
+// non-nil but blank object must not be mistaken for a GCP credential. Any
+// non-blank field keeps the credential, so a partially filled configuration
+// still fails closed instead of silently sending no auth.
+func IsEmptyGCPCredential(credential *GCPCredential) bool {
+	if credential == nil {
+		return true
+	}
+
+	return strings.TrimSpace(credential.Region) == "" &&
+		strings.TrimSpace(credential.ProjectID) == "" &&
+		strings.TrimSpace(credential.JSONData) == ""
+}
+
+// HasAnyCredential reports whether the channel carries any credential at all.
+// It is the single membership judgment shared by request construction (a
+// channel with no credential is deliberately keyless) and model discovery (a
+// stored credential must never be forwarded to a changed endpoint).
+//
+// A partially written OAuth object counts: IsOAuth requires a usable access
+// token, but a refresh-token-only or id-token-only object left behind by an
+// interrupted exchange must still fail closed instead of becoming anonymous.
+// Vertex service accounts count as credentials only when they resolve to a
+// signing-key identity, matching what GetAllCredentialRefs and the Vertex
+// outbound require. A record that cannot produce a ref is not usable
+// authentication, so it must not make a channel look credentialled.
+func (c *ChannelCredentials) HasAnyCredential() bool {
+	if c == nil {
+		return false
+	}
+
+	if c.IsOAuth() || c.OAuth != nil || len(c.OAuths) > 0 {
+		return true
+	}
+
+	if strings.TrimSpace(c.APIKey) != "" || len(c.GetAllAPIKeys()) > 0 {
+		return true
+	}
+
+	if !IsEmptyGCPCredential(c.GCP) {
+		return true
+	}
+
+	// Vertex service accounts are credentials only when they resolve to a
+	// signing-key identity, which is the same capability GetAllCredentialRefs
+	// and the Vertex outbound rely on. A record that cannot produce a ref is
+	// not usable authentication and must not make a channel look credentialled.
+	for _, account := range c.VertexServiceAccounts {
+		if account.CredentialRef() != "" {
+			return true
+		}
+	}
+
+	return c.Azure != nil
+}
+
 // OAuthCredentialRef identifies the OAuth credential of a channel in the
 // auto-disable bookkeeping. A channel holds at most one OAuth credential, and
 // its access token is replaced on every refresh, so a fixed sentinel is used as

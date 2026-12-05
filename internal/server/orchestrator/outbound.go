@@ -753,10 +753,11 @@ func (p *PersistentOutboundTransformer) TransformRequest(ctx context.Context, ll
 	if err != nil {
 		if credentialErr, ok := errors.AsType[*biz.VertexCredentialError](err); ok {
 			p.state.Perf = &biz.PerformanceRecord{
-				ChannelID: candidate.Channel.ID,
-				APIKey:    credentialErr.CredentialRef,
-				StartTime: transformStarted,
-				Stream:    llmRequest.Stream != nil && *llmRequest.Stream,
+				ChannelID:          candidate.Channel.ID,
+				CredentialSnapshot: candidate.Channel,
+				APIKey:             credentialErr.CredentialRef,
+				StartTime:          transformStarted,
+				Stream:             llmRequest.Stream != nil && *llmRequest.Stream,
 			}
 			p.state.Perf.MarkFailedWithMessage(ExtractErrorCode(err), extractErrorMessageForMatching(err))
 			p.state.ChannelService.AsyncRecordPerformance(ctx, p.state.Perf)

@@ -670,7 +670,7 @@ func (h *RealtimeHandlers) recordConnectionFailure(ctx context.Context, target *
 }
 
 type realtimeAPIKeyFailureEvaluator interface {
-	EvaluateAPIKeyRulesForFailure(context.Context, int, string, int, string) bool
+	EvaluateAPIKeyRulesForFailure(context.Context, int, string, int, string, *biz.Channel) bool
 }
 
 func evaluateRealtimeAPIKeyFailure(ctx context.Context, channels realtimeAPIKeyFailureEvaluator, target *orchestrator.RealtimeTarget, status int, message string) {
@@ -681,7 +681,7 @@ func evaluateRealtimeAPIKeyFailure(ctx context.Context, channels realtimeAPIKeyF
 	if !ok || key == "" {
 		return
 	}
-	channels.EvaluateAPIKeyRulesForFailure(ctx, target.Channel.ID, key, status, message)
+	channels.EvaluateAPIKeyRulesForFailure(ctx, target.Channel.ID, key, status, message, target.Channel)
 }
 
 func realtimeAPIKeyFailureMessage(err error, fallback string) string {

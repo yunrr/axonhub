@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/enttest"
@@ -649,22 +650,25 @@ func TestRecordPerformance_AdvancesRoundRobinSuccessCursor(t *testing.T) {
 
 	svc := newTestChannelService(client)
 
-	ch := withStrategy(newKeyChannel(7, []string{"k1", "k2"}), objects.APIKeyStrategyRoundRobinSuccess, 1)
+	ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+	entity := createTestChannelWithAPIKeys(t, client, ctx, "metrics-round-robin-success", []string{"k1", "k2"})
+	ch := withStrategy(buildChannel(entity, nil), objects.APIKeyStrategyRoundRobinSuccess, 1)
 	ch.apiKeyState = svc.apiKeySelectionStateFor(ch)
 	svc.publishAPIKeySelectionSnapshot(ch)
 	p := NewRoundRobinSuccessKeyProvider(ch)
+	svc.SetEnabledChannelsForTest([]*Channel{ch})
 
-	ctx := context.Background()
 	require.Equal(t, "k1", p.Get(ctx))
 
 	// A successful request reported through the normal metrics path is the only
 	// thing that advances the cursor.
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID:        7,
-		APIKey:           "k1",
-		EndTime:          time.Now(),
-		Success:          true,
-		RequestCompleted: true,
+		ChannelID:          ch.ID,
+		CredentialSnapshot: ch,
+		APIKey:             "k1",
+		EndTime:            time.Now(),
+		Success:            true,
+		RequestCompleted:   true,
 	})
 
 	require.Equal(t, "k2", p.Get(ctx))
@@ -676,16 +680,19 @@ func TestRecordPerformance_FailedRequestDoesNotAdvanceRoundRobinSuccess(t *testi
 
 	svc := newTestChannelService(client)
 
-	ch := withStrategy(newKeyChannel(8, []string{"k1", "k2"}), objects.APIKeyStrategyRoundRobinSuccess, 1)
+	ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+	entity := createTestChannelWithAPIKeys(t, client, ctx, "metrics-failed-request", []string{"k1", "k2"})
+	ch := withStrategy(buildChannel(entity, nil), objects.APIKeyStrategyRoundRobinSuccess, 1)
 	ch.apiKeyState = svc.apiKeySelectionStateFor(ch)
 	svc.publishAPIKeySelectionSnapshot(ch)
 	p := NewRoundRobinSuccessKeyProvider(ch)
+	svc.SetEnabledChannelsForTest([]*Channel{ch})
 
-	ctx := context.Background()
 	require.Equal(t, "k1", p.Get(ctx))
 
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID:          8,
+		ChannelID:          ch.ID,
+		CredentialSnapshot: ch,
 		APIKey:             "k1",
 		EndTime:            time.Now(),
 		Success:            false,
@@ -702,20 +709,22 @@ func TestRecordPerformance_SuccessDoesNotTouchOtherStrategies(t *testing.T) {
 
 	svc := newTestChannelService(client)
 
+	ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+	entity := createTestChannelWithAPIKeys(t, client, ctx, "metrics-fixed-success", []string{"k1", "k2"})
 	// A fixed channel has no success counter; a success report must be a no-op.
-	ch := withStrategy(newKeyChannel(9, []string{"k1", "k2"}), objects.APIKeyStrategyFixed)
+	ch := withStrategy(buildChannel(entity, nil), objects.APIKeyStrategyFixed)
 	ch.apiKeyState = svc.apiKeySelectionStateFor(ch)
 	svc.publishAPIKeySelectionSnapshot(ch)
-
-	ctx := context.Background()
+	svc.SetEnabledChannelsForTest([]*Channel{ch})
 
 	require.NotPanics(t, func() {
 		svc.RecordPerformance(ctx, &PerformanceRecord{
-			ChannelID:        9,
-			APIKey:           "k1",
-			EndTime:          time.Now(),
-			Success:          true,
-			RequestCompleted: true,
+			ChannelID:          ch.ID,
+			CredentialSnapshot: ch,
+			APIKey:             "k1",
+			EndTime:            time.Now(),
+			Success:            true,
+			RequestCompleted:   true,
 		})
 	})
 

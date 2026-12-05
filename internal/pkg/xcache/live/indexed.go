@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,6 +91,11 @@ type IndexedOptions[K comparable, V any] struct {
 	// LoadOneFunc loads a single item by key.
 	// Return the item, or error if not found (e.g., ent.NotFoundError).
 	LoadOneFunc func(ctx context.Context, key K) (V, error)
+
+	// LoadManyFunc optionally loads a batch. A successful response omits missing
+	// keys; any error fails the whole batch and is never negatively cached.
+	// Required only by GetMany; existing single-key callers need not configure it.
+	LoadManyFunc func(ctx context.Context, keys []K) ([]V, error)
 
 	// LoadSinceFunc fetches items changed since the given time for incremental refresh.
 	// - For initial load (since is zero), return all items.
@@ -262,6 +269,125 @@ func (c *IndexedCache[K, V]) Get(ctx context.Context, key K) (V, error) {
 	}
 
 	return c.loadOne(ctx, key)
+}
+
+// GetMany returns an independent map of existing values, omitting negative hits.
+// All cold keys are loaded once per batch. Only identical batches coalesce;
+// single-key and overlapping batch loads still share invalidation epochs.
+func (c *IndexedCache[K, V]) GetMany(ctx context.Context, keys []K) (map[K]V, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.opts.LoadManyFunc == nil {
+		return nil, errors.New("live.IndexedCache: LoadManyFunc is required for GetMany")
+	}
+	result, missing, epochs := c.cachedMany(keys)
+	if len(missing) == 0 {
+		return result, nil
+	}
+	loaded, err, _ := c.sf.Do(c.manyFlightKey(missing, epochs), func() (any, error) {
+		return c.loadMany(ctx, missing)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Never expose the flight's map: callers may independently add/delete keys.
+	//nolint:forcetypeassert // The batch flight above always returns map[K]V.
+	maps.Copy(result, loaded.(map[K]V))
+	return result, nil
+}
+
+func (c *IndexedCache[K, V]) loadMany(ctx context.Context, missing []K) (map[K]V, error) {
+	// Another load may have filled these keys before this flight started.
+	batch, cold, observed := c.cachedMany(missing)
+	if len(cold) == 0 {
+		return batch, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	items, err := c.opts.LoadManyFunc(ctx, cold)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	found := make(map[K]V, len(items))
+	for _, item := range items {
+		key := c.opts.KeyFunc(item)
+		if _, requested := observed[key]; !requested {
+			continue
+		}
+		if c.opts.DeletedFunc == nil || !c.opts.DeletedFunc(item) {
+			found[key] = item
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range cold {
+		value, exists := found[key]
+		if exists {
+			batch[key] = value
+		}
+		// Both positive and negative results must lose to invalidation.
+		if c.epochs[key] != observed[key] {
+			continue
+		}
+		if exists {
+			c.index[key] = &cacheItem[V]{value: value, expireAt: c.calcExpireAt()}
+		} else {
+			c.index[key] = &cacheItem[V]{isEmpty: true, expireAt: c.calcNegativeExpireAt()}
+		}
+	}
+	return batch, nil
+}
+
+// cachedMany distinguishes valid negative entries from genuinely cold keys and
+// snapshots the latter's epochs under the same lock as the cache read.
+func (c *IndexedCache[K, V]) cachedMany(keys []K) (map[K]V, []K, map[K]uint64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	result := make(map[K]V, len(keys))
+	missing := make([]K, 0, len(keys))
+	epochs := make(map[K]uint64, len(keys))
+	seen := make(map[K]struct{}, len(keys))
+	for _, key := range keys {
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		if item, ok := c.index[key]; ok && !item.IsExpired() {
+			if !item.isEmpty {
+				result[key] = item.value
+			}
+			continue
+		}
+		missing = append(missing, key)
+		epochs[key] = c.epochs[key]
+	}
+	return result, missing, epochs
+}
+
+func (c *IndexedCache[K, V]) manyFlightKey(keys []K, epochs map[K]uint64) string {
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		encoded := c.sfKey(key)
+		parts = append(parts, fmt.Sprintf("%d:%s:%d", len(encoded), encoded, epochs[key]))
+	}
+	slices.Sort(parts)
+	// The prefix cannot collide with sfKey's Go type prefix. Length encoding
+	// separates arbitrary string keys; epochs detach post-invalidation readers
+	// without another registry of batch flights for Invalidate to maintain.
+	var result strings.Builder
+	result.WriteString("\x00many:")
+	for _, part := range parts {
+		fmt.Fprintf(&result, "%d:%s", len(part), part)
+	}
+	return result.String()
 }
 
 // GetCached retrieves a value only from cache, without loading from source.

@@ -12,8 +12,18 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { registerHooks } from 'node:module';
 import ts from 'typescript';
 import { loadChannelSchema } from '../data/load-channel-schema.mjs';
+
+const oauthURL = new URL('../data/oauth-entries.ts', import.meta.url).href;
+await loadChannelSchema();
+const oauthResolve = registerHooks({ resolve(specifier, context, next) {
+  return context.parentURL === oauthURL && specifier === './schema'
+    ? { url: new URL('../data/schema.ts', import.meta.url).href, shortCircuit: true } : next(specifier, context);
+} });
+await import(oauthURL);
+oauthResolve.deregister();
 
 const dialogSource = readFileSync(new URL('./channels-action-dialog.tsx', import.meta.url), 'utf8');
 const dialogAst = ts.createSourceFile('channels-action-dialog.tsx', dialogSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -88,6 +98,7 @@ async function loadSubmitRunnerFactory() {
   const mergeUrl = new URL('../utils/merge.ts', import.meta.url).href;
 
   const moduleSource = [
+    `import { normalizeOAuthEntries, withoutOAuthSubscriptions } from '${oauthURL}';`,
     `import { toVertexServiceAccountInputs } from '${vertexUrl}';`,
     `import { mergeChannelSettingsForUpdate } from '${mergeUrl}';`,
     ...helperNodes.map((node) => node.getText(dialogAst).replace(/^export\s+/, '')),
@@ -183,6 +194,7 @@ function makeSubmitHarness(overrides = {}) {
           success: (msg) => captured.toastSuccesses.push(msg),
         },
         form: {
+          formState: { dirtyFields: {} },
           setError: (field, err) => captured.formErrors.push({ field, err }),
           reset: () => {},
         },
@@ -211,6 +223,39 @@ function makeSubmitHarness(overrides = {}) {
     },
   };
 }
+
+for (const mode of ['create', 'edit', 'duplicate']) {
+  test(`Claude third-party keyless ${mode} executes production submit and preserves relay URL`, async () => {
+    const row = { id: 'claude-fixture', type: 'claudecode', settings: {} };
+    const harness = makeSubmitHarness({
+      derivedChannelType: 'claudecode', selectedType: 'claudecode', isClaudeCodeType: true,
+      authMode: 'third-party', selectedApiFormat: 'anthropic/messages',
+      isEdit: mode === 'edit', currentRow: mode === 'edit' ? row : undefined,
+      isDuplicate: mode === 'duplicate', duplicateFromRow: mode === 'duplicate' ? row : undefined,
+    });
+    const result = await harness.run(baseValues({ type: 'claudecode', credentials: { apiKeys: [' ', ''] } }));
+    assert.deepEqual(result.formErrors, []);
+    assert.deepEqual(result.toastErrors, []);
+    const calls = mode === 'edit' ? result.edit : mode === 'duplicate' ? result.duplicate : result.create;
+    assert.equal(calls.length, 1);
+    const input = calls[0].input ?? calls[0];
+    assert.equal(input.baseURL, 'https://api.example.test/v1');
+    assert.equal(input.type, 'claudecode');
+    if (mode === 'edit') assert.equal(input.credentials, undefined);
+    else assert.deepEqual(input.credentials.apiKeys, []);
+    assert.equal(result.closed, true);
+  });
+}
+
+test('Claude third-party submit rejects OAuth JSON and OAuth tokens in the plain-key field', async () => {
+  for (const key of ['{"access_token":"synthetic"}', 'sk-ant-oat-synthetic']) {
+    const harness = makeSubmitHarness({ derivedChannelType: 'claudecode', isClaudeCodeType: true, authMode: 'third-party' });
+    const result = await harness.run(baseValues({ type: 'claudecode', credentials: { apiKeys: [key] } }));
+    assert.equal(result.create.length, 0);
+    assert.equal(result.formErrors[0].field, 'credentials.apiKeys');
+    assert.equal(result.closed, false);
+  }
+});
 
 function baseValues(overrides = {}) {
   return {
@@ -663,6 +708,68 @@ test('anthropic_gcp schema validation still rejects blank GCP credentials on cre
   assert.equal(createChannelInputSchema.safeParse(base).success, false, 'create schema must reject blank anthropic_gcp');
   assert.equal(updateChannelInputSchema.safeParse(base).success, false, 'update schema must reject blank anthropic_gcp');
 });
+
+for (const mode of ['create', 'edit', 'duplicate']) {
+  test(`named OAuth ${mode} executes production submit and retains stable identity and all metadata`, async () => {
+    const entry = { id: 'oauth-fixture', name: 'Named fixture', projectId: 'project-fixture', credentials: { accessToken: 'access-fixture', refreshToken: 'refresh-fixture', accountID: 'account-fixture' } };
+    const row = { id: 'channel-fixture', type: 'codex', settings: {} };
+    const harness = makeSubmitHarness({
+      derivedChannelType: 'codex', selectedType: 'codex', isCodexType: true,
+      authMode: 'official', selectedApiFormat: 'openai/responses',
+      isEdit: mode === 'edit', currentRow: mode === 'edit' ? row : undefined,
+      isDuplicate: mode === 'duplicate', duplicateFromRow: mode === 'duplicate' ? row : undefined,
+    });
+    const result = await harness.run(baseValues({ type: 'codex', credentials: { oauths: [entry], apiKeys: [] } }));
+    const calls = mode === 'edit' ? result.edit : mode === 'duplicate' ? result.duplicate : result.create;
+    assert.equal(calls.length, 1);
+    assert.deepEqual((calls[0].input ?? calls[0]).credentials.oauths, [entry]);
+    assert.equal(result.closed, true);
+  });
+}
+
+test('Claude named OAuth additions are dirty credentials and reach production edit payload instead of being omitted', async () => {
+  let binding;
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(dialogAst) === 'keepSavedClaudeOAuth') binding = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(dialogAst);
+  const official = findTopLevelFunction('isOfficialClaudeCodeChannel').getText(dialogAst);
+  const module = await loadTsModule(`${findTopLevelFunction('isClaudeCodeOAuthCredential').getText(dialogAst)}\n${official}\nexport function keep(deps) { const { isEdit, currentRow, authMode, dirtyFields } = deps; return ${binding.getText(dialogAst)}; }`);
+  const entry = { id: 'oauth-claude', name: 'Claude', credentials: { accessToken: 'access' } };
+  const row = { id: 'channel-fixture', type: 'claudecode', credentials: { oauths: [entry] }, settings: {} };
+  const deps = { isEdit: true, currentRow: row, authMode: 'official', dirtyFields: {} };
+  assert.equal(module.keep(deps), true);
+  const keepSavedClaudeOAuth = module.keep({ ...deps, dirtyFields: { credentials: { oauths: true } } });
+  assert.equal(keepSavedClaudeOAuth, false);
+  const next = { ...entry, name: 'Changed name', projectId: 'project-fixture' };
+  const result = await makeSubmitHarness({ ...deps, keepSavedClaudeOAuth, derivedChannelType: 'claudecode', isClaudeCodeType: true }).run(baseValues({ type: 'claudecode', credentials: { oauths: [next] } }));
+  assert.deepEqual(result.edit[0].input.credentials.oauths, [next]);
+});
+
+test('removing the last named entry sends an explicit empty list rather than silently retaining stored credentials', async () => {
+  const result = await makeSubmitHarness({
+    isEdit: true, currentRow: { id: 'channel-fixture', type: 'codex', settings: {} },
+    form: { formState: { dirtyFields: { credentials: { oauths: true } } }, reset: () => {}, setError: () => {} },
+  }).run(baseValues({ credentials: { oauths: [], apiKeys: [] } }));
+  assert.deepEqual(result.edit[0].input.credentials.oauths, []);
+});
+
+test('invalid named OAuth draft stays open and reports a field error without invoking mutations', async () => {
+  const result = await makeSubmitHarness().run(baseValues({ credentials: { oauths: [{ id: 'broken', credentials: {} }] } }));
+  assert.equal(result.create.length, 0);
+  assert.equal(result.closed, false);
+  assert.equal(result.formErrors[0].field, 'credentials.oauths');
+  assert.match(result.toastErrors[0], /credentialsInvalid/);
+});
+
+for (const type of ['codex', 'claudecode']) {
+  test(`${type} third-party production submit drops inherited named OAuth and permits empty relay key`, async () => {
+    const result = await makeSubmitHarness({ derivedChannelType: type, authMode: 'third-party' }).run(baseValues({ type, credentials: { apiKeys: [], isOAuth: true, oauths: [{ id: 'old', credentials: { accessToken: 'fixture' } }] } }));
+    assert.equal(result.create.length, 1);
+    assert.deepEqual(result.create[0].credentials, { apiKeys: [], vertexApiKeys: undefined, vertexServiceAccounts: undefined });
+  });
+}
 
 test('onSubmit is wired to normalizeSubmitCredentials at the shared submit credentials seam', () => {
   const onSubmitNode = findOnSubmitInitializer();

@@ -90,6 +90,7 @@ Jev 不生成回复。一次 `POST https://api.typesafe.ai/v1/systemone` 对同�
 manifest.json
 plugin.js
 lib/screen.js
+lib/codec.js
 ui/guard/
 ```
 

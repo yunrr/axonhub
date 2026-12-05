@@ -353,6 +353,8 @@ export function StoragePolicySettings() {
           cleanupDays: option.cleanupDays,
         })),
       });
+    } catch (_error) {
+      // The mutation's onError displays the error; retain the draft for retry.
     } finally {
       setIsLoading(false);
     }

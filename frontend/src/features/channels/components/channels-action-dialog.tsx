@@ -1,3 +1,12 @@
+// 职责: 组织渠道创建、编辑与复制表单，挂接供应商授权及个人订阅适配。
+// 关联文件:
+//   frontend/src/features/channels/data/channels.ts
+//   frontend/src/features/channels/data/oauth-entries.ts
+//   frontend/src/features/channels/hooks/use-oauth-subscriptions.ts
+//   frontend/src/features/channels/components/oauth-subscription-list.tsx
+//   frontend/src/locales/en.json
+//   frontend/src/locales/zh.json
+// 注意事项: 已保存 OAuth 目录使用渠道身份；未保存草稿只传自身凭证，不借用已存订阅刷新。
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
@@ -93,6 +102,7 @@ import {
 import {
   Channel,
   ChannelType,
+  ChannelCredentials,
   ApiFormat,
   ChannelSettings,
   ChannelQuotaRoutingMode,
@@ -101,7 +111,9 @@ import {
   createChannelInputSchema,
   updateChannelInputSchema,
 } from '../data/schema';
-import { buildLegacyOAuthEntry, credentialTokenOf, parseOAuthCredentialText } from '../data/oauth-entries';
+import { ALWAYS_OAUTH_CHANNEL_TYPES, normalizeOAuthEntries, oauthEntryCredentialJSON, withoutOAuthSubscriptions } from '../data/oauth-entries';
+import { useOAuthSubscriptions } from '../hooks/use-oauth-subscriptions';
+import { OAuthSubscriptionList } from './oauth-subscription-list';
 import { useChannelModelPreview } from '../data/use-channel-model-preview';
 import { xaiDecodeSSO, xaiOAuthExchange, xaiOAuthStart } from '../data/xai';
 import { ProxyConfig, useOAuthFlow } from '../hooks/use-oauth-flow';
@@ -431,9 +443,10 @@ function getNextDuplicateName(name: string, existingNames: Set<string>) {
 }
 
 // Providers that are always OAuth (no third-party API key mode)
-const alwaysOAuthProviderKeys = ['antigravity', 'github_copilot', 'xai_subscription'];
+const alwaysOAuthProviderKeys = ALWAYS_OAUTH_CHANNEL_TYPES;
 
-function isOfficialCodexChannel(channel: { credentials?: { apiKey?: string | null } | null }): boolean {
+function isOfficialCodexChannel(channel: Pick<Channel, 'credentials'>): boolean {
+  if (channel.credentials?.oauths?.length || channel.credentials?.isOAuth) return true;
   try {
     const apiKey = channel.credentials?.apiKey || '';
     const json = JSON.parse(apiKey);
@@ -449,8 +462,8 @@ function isClaudeCodeOAuthCredential(raw: string): boolean {
 }
 
 function isOfficialClaudeCodeChannel(channel: Pick<Channel, 'baseURL' | 'credentials'>): boolean {
-  const { apiKey, apiKeys, isOAuth } = channel.credentials ?? {};
-  if (isOAuth || isClaudeCodeOAuthCredential(apiKey || '') || apiKeys?.some(isClaudeCodeOAuthCredential)) return true;
+  const { apiKey, apiKeys, isOAuth, oauths } = channel.credentials ?? {};
+  if (oauths?.length || isOAuth || isClaudeCodeOAuthCredential(apiKey || '') || apiKeys?.some(isClaudeCodeOAuthCredential)) return true;
   if (apiKey || apiKeys?.some((key) => key.trim())) return false;
   return channel.baseURL === getDefaultBaseURL('claudecode');
 }
@@ -510,14 +523,16 @@ function parseOauthToken(oauthApiKey: string): string {
 // or auth.json row that is copied/edited into third-party mode still carries its
 // old JSON in `credentials.apiKey`; the backend replaces credentials wholesale,
 // so the inherited value must be dropped before submit or it silently revives.
-function getThirdPartySubmitCredentials<T extends { apiKey?: string | null; apiKeys?: string[] | null }>(
+function getThirdPartySubmitCredentials<T extends { apiKey?: string | null; apiKeys?: string[] | null; oauths?: ChannelCredentials['oauths']; isOAuth?: boolean }>(
   credentials: T,
   channel: { type?: ChannelType | null; authMode: string }
 ): T {
-  if (channel.authMode !== 'third-party' || (channel.type !== 'codex' && channel.type !== 'claudecode')) return credentials;
-  if (channel.type === 'claudecode' && !credentials.apiKeys?.length && !isClaudeCodeOAuthCredential(credentials.apiKey || '')) return credentials;
+  if (channel.authMode !== 'third-party' || (channel.type !== 'codex' && channel.type !== 'claudecode')) {
+    return credentials.oauths ? { ...credentials, oauths: normalizeOAuthEntries(credentials.oauths) } : credentials;
+  }
+  if (channel.type === 'claudecode' && !credentials.oauths && !credentials.isOAuth && !credentials.apiKeys?.length && !isClaudeCodeOAuthCredential(credentials.apiKey || '')) return credentials;
 
-  const { apiKey: _inheritedOAuthCredentials, ...thirdPartyCredentials } = credentials;
+  const { apiKey: _inheritedOAuthCredentials, ...thirdPartyCredentials } = withoutOAuthSubscriptions(credentials);
   return thirdPartyCredentials as T;
 }
 
@@ -580,7 +595,7 @@ function getFetchModelsApiKey(input: {
 
 // Third-party channels reject an OAuth-shaped credential so a save can never
 // persist a channel that still authenticates with the inherited JSON. A keyless
-// Codex channel is allowed: it then reaches its relay unauthenticated.
+// Codex or Claude Code channel is allowed: it reaches its relay unauthenticated.
 function getThirdPartyCredentialError(channel: {
   type?: string | null;
   authMode: string;
@@ -589,8 +604,7 @@ function getThirdPartyCredentialError(channel: {
 }): string | undefined {
   if (channel.authMode !== 'third-party') return undefined;
   if (channel.type === 'claudecode') {
-    const key = getFetchModelsApiKey(channel);
-    if (!key || channel.apiKeys?.some((key) => key && isClaudeCodeOAuthCredential(key))) {
+    if (channel.apiKeys?.some((key) => key && isClaudeCodeOAuthCredential(key))) {
       return 'channels.dialogs.oauth.errors.thirdPartyPlainKeyRequired';
     }
     return undefined;
@@ -1146,7 +1160,8 @@ export function ChannelsActionDialog({
     currentRow?.type === 'claudecode' &&
     authMode === 'official' &&
     isOfficialClaudeCodeChannel(currentRow) &&
-    !dirtyFields.credentials?.apiKey;
+    !dirtyFields.credentials?.apiKey &&
+    !dirtyFields.credentials?.oauths;
 
   // These controls live outside react-hook-form, but navigating away must still
   // warn before discarding their edits.
@@ -1208,78 +1223,7 @@ export function ChannelsActionDialog({
   const apiKeysCount = useMemo(() => (apiKeys || []).filter((k) => k.trim().length > 0).length, [apiKeys]);
   const isSubmitting = createChannel.isPending || duplicateChannel.isPending || updateChannelSettings.isPending;
 
-  // OAuth 订阅追加：授权 / auth.json 成功后写入 credentials.oauths，可连续导入多个账号。
-  // 注意：useOAuthFlow 的 onSuccess 回调运行时本闭包已完成初始化，此处引用顺序是安全的。
-  const appendOAuthSubscription = useCallback(
-    (rawCredentials: string): boolean => {
-      const parsed = parseOAuthCredentialText(rawCredentials);
-      if ('error' in parsed) {
-        toast.error(t('channels.dialogs.oauth.errors.credentialsInvalid'));
-        return false;
-      }
-
-      const existing = form.getValues('credentials.oauths') ?? [];
-      // 首次追加时，把旧版存在 apiKey 字段里的单订阅迁移为条目（沿用哨兵 ref）
-      const legacy = existing.length > 0 ? undefined : buildLegacyOAuthEntry(form.getValues('credentials.apiKey'));
-      const base = legacy ? [...existing, legacy] : existing;
-
-      if (base.some((entry) => credentialTokenOf(entry) === credentialTokenOf(parsed.entry))) {
-        toast.info(t('channels.dialogs.oauth.subscriptionDuplicate'));
-        return true;
-      }
-
-      form.setValue('credentials.oauths', [...base, parsed.entry], { shouldDirty: true, shouldValidate: true });
-      // 旧订阅已迁移为条目后，apiKey 字段不再使用，清空完成布局迁移
-      if (legacy) {
-        form.setValue('credentials.apiKey', undefined, { shouldDirty: true });
-      }
-      form.clearErrors('credentials.apiKey');
-      toast.success(t('channels.dialogs.oauth.subscriptionAdded'));
-      return true;
-    },
-    [form, t]
-  );
-
-  const removeOAuthSubscription = useCallback(
-    (id: string) => {
-      const existing = form.getValues('credentials.oauths') ?? [];
-      form.setValue(
-        'credentials.oauths',
-        existing.filter((entry) => entry.id !== id),
-        { shouldDirty: true, shouldValidate: true }
-      );
-    },
-    [form]
-  );
-
-  const oauthSubscriptions = form.watch('credentials.oauths');
-
-  const renderOAuthSubscriptionList = () => {
-    if (!oauthSubscriptions || oauthSubscriptions.length === 0) {
-      return null;
-    }
-    return (
-      <div className='mt-3 space-y-1.5'>
-        <p className='text-sm font-medium'>{t('channels.dialogs.oauth.subscriptionsTitle', { count: oauthSubscriptions.length })}</p>
-        <div className='flex flex-wrap gap-1.5'>
-          {oauthSubscriptions.map((entry) => (
-            <Badge key={entry.id} variant='secondary' className='gap-1 pr-1'>
-              <span className='max-w-48 truncate'>{entry.name || `${entry.id}…`.slice(0, 16)}</span>
-              <button
-                type='button'
-                aria-label={t('common.buttons.delete')}
-                className='hover:bg-muted rounded-full p-0.5'
-                onClick={() => removeOAuthSubscription(entry.id)}
-              >
-                <X className='h-3 w-3' />
-              </button>
-            </Badge>
-          ))}
-        </div>
-        <p className='text-muted-foreground text-xs'>{t('channels.dialogs.oauth.subscriptionsHint')}</p>
-      </div>
-    );
-  };
+  const { appendOAuthSubscription, removeOAuthSubscription, oauthSubscriptions } = useOAuthSubscriptions(form);
 
   const { data: disabledKeys = [], isFetching: isFetchingDisabledKeys } = useChannelDisabledAPIKeys(currentRow?.id || '', {
     enabled: isEdit && !!currentRow?.id && showApiKeysPanel,
@@ -1699,7 +1643,7 @@ export function ChannelsActionDialog({
     (oauth: ReturnType<typeof useOAuthFlow>, description: string) => (
       <div className='mt-3 space-y-2'>
         <div className='rounded-md border p-3'>
-          {renderOAuthSubscriptionList()}
+          <OAuthSubscriptionList entries={oauthSubscriptions} onRemove={removeOAuthSubscription} disabled={isSubmitting} />
           <div className='flex flex-wrap items-center gap-2'>
             <Button type='button' variant='secondary' onClick={oauth.start} disabled={oauth.isStarting}>
               {oauth.isStarting ? t('channels.dialogs.oauth.buttons.starting') : t('channels.dialogs.oauth.buttons.startOAuth')}
@@ -1743,7 +1687,7 @@ export function ChannelsActionDialog({
         </div>
       </div>
     ),
-    [renderOAuthSubscriptionList, t]
+    [oauthSubscriptions, removeOAuthSubscription, isSubmitting, t]
   );
 
   const applyXAISSO = useCallback(async () => {
@@ -1876,8 +1820,8 @@ export function ChannelsActionDialog({
             }
           : { ...submittedCredentials, vertexApiKeys: undefined, vertexServiceAccounts: undefined };
 
-      // A third-party Codex channel authenticates with a plain API key: reject an
-      // empty or inherited OAuth-shaped credential instead of saving it.
+      // Relays may be keyless; OAuth-shaped values in their plain-key field
+      // must still be rejected before credentials are submitted.
       const thirdPartyCredentialError = getThirdPartyCredentialError({
         type: values.type || derivedChannelType,
         authMode,
@@ -2015,7 +1959,8 @@ export function ChannelsActionDialog({
         // A catalog preview can refresh the saved credentials while the form is open.
         if (
           keepSavedClaudeOAuth ||
-          (!hasApiKey &&
+          (!form.formState.dirtyFields.credentials?.oauths &&
+            !hasApiKey &&
             !hasApiKeys &&
             !hasManagementApiKey &&
             !hasGcpCredentials &&
@@ -2098,7 +2043,10 @@ export function ChannelsActionDialog({
       setManualModels([]);
       onOpenChange(false);
     } catch (_error) {
-      void _error;
+      if (_error instanceof Error && _error.message === 'channels.dialogs.oauth.errors.credentialsInvalid') {
+        form.setError('credentials.oauths', { type: 'manual', message: t(_error.message) });
+        toast.error(t(_error.message));
+      }
     }
   };
 
@@ -2176,7 +2124,10 @@ export function ChannelsActionDialog({
     const channelType = form.getValues('type');
     const baseURL = getModelFetchBaseURL(selectedApiFormat, form.getValues('baseURL'), realtimeHost);
     const apiKeys = form.getValues('credentials.apiKeys');
-    const oauthApiKey = form.getValues('credentials.apiKey');
+    const oauthEntries = form.getValues('credentials.oauths');
+    const useNamedOAuth = !!oauthEntries?.length && (authMode !== 'third-party' || alwaysOAuthProviderKeys.includes(channelType || ''));
+    const oauthApiKey = useNamedOAuth ? oauthEntryCredentialJSON(oauthEntries[0]) : form.getValues('credentials.apiKey');
+    const sameSavedNamedOAuth = isEdit && useNamedOAuth && baseURL === currentRow?.baseURL && !form.formState.dirtyFields.credentials?.oauths && !form.formState.dirtyFields.credentials?.apiKey;
     const vertexApiKeys = channelType === 'gemini_vertex' ? form.getValues('credentials.vertexApiKeys') : undefined;
     const selectedVertexCredential = vertexApiKeys?.find(
       (credential) => credential.apiKey.trim().length > 0 && credential.projectID.trim().length > 0 && credential.region.trim().length > 0
@@ -2204,11 +2155,11 @@ export function ChannelsActionDialog({
       const claudeOAuth = channelType === 'claudecode' && authMode === 'official';
       const sameSavedClaudeOAuth = claudeOAuth && keepSavedClaudeOAuth && baseURL === currentRow?.baseURL;
       // A blank draft in official mode must not borrow the stored third-party key.
-      const includeChannelID = isEdit && (!claudeOAuth || sameSavedClaudeOAuth || !!firstApiKey);
+      const includeChannelID = isEdit && (!useNamedOAuth || sameSavedNamedOAuth) && (!claudeOAuth || sameSavedClaudeOAuth || !!firstApiKey);
       const result = await fetchModels.mutateAsync({
         channelType,
         baseURL,
-        apiKey: sameSavedClaudeOAuth ? undefined : firstApiKey || undefined,
+        apiKey: sameSavedNamedOAuth || sameSavedClaudeOAuth ? undefined : firstApiKey || undefined,
         proxy: claudeOAuth
           ? { type: proxyType, ...proxyConfig, disableConnectionReuse: currentRow?.settings?.proxy?.disableConnectionReuse ?? undefined }
           : undefined,
@@ -2304,7 +2255,7 @@ export function ChannelsActionDialog({
 
     if (isCopilotType) {
       const oauthApiKey = form.watch('credentials.apiKey');
-      const hasOAuthToken = !!parseOauthToken(oauthApiKey || '');
+      const hasOAuthToken = !!parseOauthToken(oauthApiKey || '') || !!form.watch('credentials.oauths')?.length;
       return !!baseURL && hasOAuthToken;
     }
 
@@ -2798,7 +2749,7 @@ export function ChannelsActionDialog({
 
                             <div className='mt-3 space-y-2'>
                               <div className='rounded-md border p-3'>
-                                {renderOAuthSubscriptionList()}
+                                <OAuthSubscriptionList entries={oauthSubscriptions} onRemove={removeOAuthSubscription} disabled={isSubmitting} />
 
                                 <div className='flex flex-wrap items-center gap-2'>
                                   <Button
@@ -2871,7 +2822,7 @@ export function ChannelsActionDialog({
                         <div className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                           <div className='col-span-2' />
                           <div className='space-y-4 md:col-span-6'>
-                            {renderOAuthSubscriptionList()}
+                            <OAuthSubscriptionList entries={oauthSubscriptions} onRemove={removeOAuthSubscription} disabled={isSubmitting} />
                             <CopilotDeviceFlow
                               existingCredentials={
                                 form.watch('credentials.apiKey') || (form.watch('credentials.oauths')?.length ? '{}' : '')

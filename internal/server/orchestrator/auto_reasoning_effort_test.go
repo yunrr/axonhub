@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,8 +11,8 @@ import (
 	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/enttest"
+	"github.com/looplj/axonhub/internal/ent/intercept"
 	"github.com/looplj/axonhub/internal/objects"
-	"github.com/looplj/axonhub/internal/pkg/xcache"
 	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm"
 )
@@ -258,9 +259,11 @@ func TestAutoReasoningEffortMiddleware_OnInboundLlmRequest(t *testing.T) {
 
 			var modelService *biz.ModelService
 			if !tt.withoutService {
+				cache := biz.NewModelCacheService(biz.ModelCacheServiceParams{Ent: client})
+				defer cache.Stop()
 				modelService = biz.NewModelService(biz.ModelServiceParams{
 					Ent:           client,
-					CacheConfig:   xcache.Config{Mode: xcache.ModeMemory},
+					ModelCache:    cache,
 					SystemService: systemService,
 				})
 			}
@@ -283,9 +286,45 @@ func TestAutoReasoningEffortMiddleware_OnInboundLlmRequest(t *testing.T) {
 	}
 }
 
-// TestAutoReasoningEffortMiddleware_CachesModelCard verifies the model card lookup is cached:
-// a direct database change is invisible until the cache is invalidated through ModelService.
-func TestAutoReasoningEffortMiddleware_CachesModelCard(t *testing.T) {
+func TestAutoReasoningEffortMiddleware_ReusesMissingCompleteName(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:reasoning-missing-complete?mode=memory&cache=shared&_fk=0")
+	defer client.Close()
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	client.Model.Create().SetModelID("gpt-5.4").SetName("GPT-5.4").
+		SetDeveloper("test").SetIcon("test").SetGroup("test").
+		SetSettings(&objects.ModelSettings{}).
+		SetModelCard(&objects.ModelCard{ReasoningEfforts: []string{"high"}}).
+		SetStatus("enabled").SaveX(ctx)
+	cache := biz.NewModelCacheService(biz.ModelCacheServiceParams{Ent: client})
+	defer cache.Stop()
+	service := biz.NewModelService(biz.ModelServiceParams{Ent: client, ModelCache: cache})
+	middleware := applyAutoReasoningEffort(&RequestSettings{
+		ModelSettings: biz.SystemModelSettings{AutoReasoningEffort: true},
+	}, service)
+	var reads atomic.Int32
+	client.Model.Intercept(intercept.Func(func(context.Context, intercept.Query) error {
+		reads.Add(1)
+		return nil
+	}))
+	// The base model is preloaded; only the missing full name needs one lookup.
+	first, err := middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-high"})
+	require.NoError(t, err)
+	require.Equal(t, "gpt-5.4", first.Model)
+	require.Equal(t, "high", first.ReasoningEffort)
+	require.EqualValues(t, 1, reads.Load())
+	reads.Store(0)
+	for range 5 {
+		next, err := middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-high"})
+		require.NoError(t, err)
+		require.Equal(t, "gpt-5.4", next.Model)
+		require.Equal(t, "high", next.ReasoningEffort)
+	}
+	require.Zero(t, reads.Load(), "repeated reasoning suffix requests must reuse the negative full name")
+}
+
+// A backup-style direct update must change the accepted suffix immediately,
+// even when routing has already cached the full model card.
+func TestAutoReasoningEffortMiddleware_ModelCardMutation(t *testing.T) {
 	ctx := authz.WithTestBypass(context.Background())
 
 	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
@@ -305,9 +344,11 @@ func TestAutoReasoningEffortMiddleware_CachesModelCard(t *testing.T) {
 		SetStatus("enabled").
 		SaveX(ctx)
 
+	cache := biz.NewModelCacheService(biz.ModelCacheServiceParams{Ent: client})
+	defer cache.Stop()
 	modelService := biz.NewModelService(biz.ModelServiceParams{
 		Ent:           client,
-		CacheConfig:   xcache.Config{Mode: xcache.ModeMemory},
+		ModelCache:    cache,
 		SystemService: systemService,
 	})
 
@@ -319,22 +360,26 @@ func TestAutoReasoningEffortMiddleware_CachesModelCard(t *testing.T) {
 	_, err := middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-minimal"})
 	require.Error(t, err)
 
-	// Change the card behind the service: the cached levels must still apply.
+	// The unified Model mutation hook covers direct writes such as restoration.
 	client.Model.UpdateOneID(modelRow.ID).
 		SetModelCard(&objects.ModelCard{ReasoningEfforts: []string{"minimal"}}).
 		SaveX(ctx)
-
-	_, err = middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-minimal"})
-	require.Error(t, err, "cached levels should still reject minimal")
-
-	// Invalidate through the service: the new levels apply immediately.
-	_, err = modelService.UpdateModel(ctx, modelRow.ID, &ent.UpdateModelInput{
-		ModelCard: &objects.ModelCard{ReasoningEfforts: []string{"minimal"}},
-	})
-	require.NoError(t, err)
 
 	normalized, err := middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-minimal"})
 	require.NoError(t, err)
 	assert.Equal(t, "gpt-5.4", normalized.Model)
 	assert.Equal(t, "minimal", normalized.ReasoningEffort)
+
+	// ModelService mutations use the same invalidation path.
+	_, err = modelService.UpdateModel(ctx, modelRow.ID, &ent.UpdateModelInput{
+		ModelCard: &objects.ModelCard{ReasoningEfforts: []string{"high"}},
+	})
+	require.NoError(t, err)
+
+	_, err = middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-minimal"})
+	require.Error(t, err, "updated levels must reject the removed effort")
+	normalized, err = middleware.OnInboundLlmRequest(ctx, &llm.Request{Model: "gpt-5.4-high"})
+	require.NoError(t, err)
+	assert.Equal(t, "gpt-5.4", normalized.Model)
+	assert.Equal(t, "high", normalized.ReasoningEffort)
 }

@@ -8,6 +8,7 @@
 //   frontend/src/locales/zh-CN/system.json
 // 注意事项:
 //   剩余次数不代表现在可兑换；后端会再次检查所选权益资格，重置不会自动重试。
+//   channelID 始终为真实渠道 ID，命名订阅通过独立 subscriptionID 指定。
 //   权益名称只按 clears 覆盖的窗口推导，不按上游 label 判断，上游 label 只放在悬停提示里。
 //   模型周额度的模型名来自后端 windowModels，不在前端写死。
 import { useState } from 'react';
@@ -55,7 +56,7 @@ export function getSharedClaudeBlockReason(reasons: (string | null)[]) {
   return reasons.every((reason) => reason === reasons[0]) ? reasons[0] : null;
 }
 
-export function ClaudeResetCredits({ channelID, resets }: { channelID: string; resets?: ProviderQuotaResetList }) {
+export function ClaudeResetCredits({ channelID, subscriptionID, resets }: { channelID: string; subscriptionID?: string; resets?: ProviderQuotaResetList }) {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [pendingID, setPendingID] = useState<string | null>(null);
@@ -108,7 +109,7 @@ export function ClaudeResetCredits({ channelID, resets }: { channelID: string; r
     if (pendingID || reasons[index] !== null) return;
     setPendingID(grant.id);
     try {
-      await resetChannelQuotaNow(channelID, { resetID: grant.id });
+      await resetChannelQuotaNow(channelID, { subscriptionID, resetID: grant.id });
       toast.success(t('quota.claude.resetSuccess'));
     } catch (error) {
       toast.error(t('quota.claude.resetError'), { description: error instanceof Error ? error.message : String(error) });

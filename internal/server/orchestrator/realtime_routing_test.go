@@ -27,6 +27,16 @@ import (
 	openairt "github.com/looplj/axonhub/llm/transformer/openai/realtime"
 )
 
+func TestRealtimePerformanceKeepsTargetSnapshot(t *testing.T) {
+	old := &biz.Channel{Channel: &ent.Channel{ID: 73, BaseURL: "https://old.invalid"}}
+	current := &biz.Channel{Channel: &ent.Channel{ID: 73, BaseURL: "https://new.invalid"}}
+	target := &RealtimeTarget{Channel: old}
+	perf := newRealtimePerformanceRecord(target, time.Now(), nil, 0)
+	target.Channel = current
+	require.Same(t, old, perf.CredentialSnapshot)
+	require.Same(t, current, newRealtimePerformanceRecord(target, time.Now(), nil, 0).CredentialSnapshot)
+}
+
 func TestRealtimeCandidateSelectionAppliesConfiguredLoadBalancer(t *testing.T) {
 	ctx, db := setupTest(t)
 	system := newTestSystemService(db)

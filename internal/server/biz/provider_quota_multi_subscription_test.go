@@ -26,16 +26,17 @@ func (c *recordingOAuthQuotaChecker) CheckQuota(_ context.Context, ch *ent.Chann
 	c.accessTokens = append(c.accessTokens, accessToken)
 	c.mu.Unlock()
 
-	status := "available"
+	status, usageRatio := "available", 0.0
 	if accessToken == "exhausted-token" {
-		status = "exhausted"
+		status, usageRatio = "exhausted", 1
 	}
 
 	return provider_quota.QuotaData{
 		Status:       status,
 		ProviderType: "codex",
 		Ready:        status == "available",
-		RawData:      map[string]any{"access_token": accessToken},
+		RawData:      map[string]any{"plan_type": "plus"},
+		Limits:       []provider_quota.QuotaLimitStatus{provider_quota.NewTokenLimitStatus(status, usageRatio, nil).WithWindow("5h", 0)},
 	}, nil
 }
 
@@ -99,6 +100,7 @@ func TestAggregateOAuthQuotaData(t *testing.T) {
 					Type:       provider_quota.QuotaLimitTypeToken,
 					Status:     "available",
 					UsageRatio: 0.25,
+					Window:     "5h",
 					Ready:      true,
 				}},
 			},
@@ -114,12 +116,13 @@ func TestAggregateOAuthQuotaData(t *testing.T) {
 					Type:       provider_quota.QuotaLimitTypeToken,
 					Status:     "exhausted",
 					UsageRatio: 1,
+					Window:     "5h",
 				}},
 			},
 		},
 	}
 
-	result := svc.aggregateOAuthQuotaData("codex", checks)
+	result := svc.aggregateOAuthQuotaData(&ent.Channel{}, "codex", checks, time.Now())
 
 	require.Equal(t, "available", result.Status, "one available subscription keeps the channel available")
 	require.True(t, result.Ready)
@@ -127,8 +130,11 @@ func TestAggregateOAuthQuotaData(t *testing.T) {
 	require.Equal(t, 1, result.RawData["available_subscription_count"])
 	require.Equal(t, "exhausted", result.RawData["_subscriptions"].([]map[string]any)[1]["status"])
 	require.Equal(t, "plus", result.RawData["plan_type"], "the representative subscription matches the channel-level status so the collapsed row is consistent")
-	require.Empty(t, result.Limits, "one subscription's limits must not override the aggregated channel status in routing")
-	require.Empty(t, extractQuotaCacheLimits(result.RawData), "representative UI limits must not be restored into the routing cache")
+	require.Len(t, result.Limits, 2, "both subscriptions retain their measured windows")
+	limits := extractQuotaCacheLimits(svc.mergeLimitsIntoQuotaData(result))
+	require.Len(t, limits, 2, "the cache preserves the account routing envelope")
+	state, _ := provider_quota.EvaluateQuotaRouting(limits, result.Status, provider_quota.QuotaLimitTypeToken, time.Now())
+	require.Equal(t, provider_quota.RoutingOpen, state, "one available subscription keeps the exhausted alternative from blocking routing")
 }
 
 func TestCheckQuotaData_AllSubscriptionsFailedReturnsError(t *testing.T) {
@@ -161,10 +167,10 @@ func (c *failingOAuthQuotaChecker) SupportsChannel(*ent.Channel) bool {
 
 func TestAggregateOAuthQuotaData_AllChecksFailed(t *testing.T) {
 	svc := &ProviderQuotaService{}
-	result := svc.aggregateOAuthQuotaData("codex", []quotaSubscriptionCheck{
+	result := svc.aggregateOAuthQuotaData(&ent.Channel{}, "codex", []quotaSubscriptionCheck{
 		{Entry: objects.NamedOAuthCredentials{ID: "sub-1"}, Err: errors.New("expired")},
 		{Entry: objects.NamedOAuthCredentials{ID: "sub-2"}, Err: errors.New("unauthorized")},
-	})
+	}, time.Now())
 
 	require.Equal(t, "unknown", result.Status)
 	require.False(t, result.Ready)

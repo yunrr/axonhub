@@ -172,7 +172,7 @@ function ConfigInput({
           onChange={(event) => onSecretChange(event.target.value)}
         />
       ) : field.enumValues.length > 0 ? (
-        <Select value={value !== undefined && value !== '' ? String(value) : undefined} onValueChange={onValueChange}>
+        <Select value={value !== undefined && value !== '' ? String(value) : ''} onValueChange={onValueChange}>
           <SelectTrigger id={inputID}>
             <SelectValue />
           </SelectTrigger>

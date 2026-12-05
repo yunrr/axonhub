@@ -39,13 +39,15 @@ type realtimeAPIKeyFailureRecorder struct {
 	apiKey    string
 	status    int
 	message   string
+	snapshot  *biz.Channel
 }
 
-func (r *realtimeAPIKeyFailureRecorder) EvaluateAPIKeyRulesForFailure(_ context.Context, channelID int, apiKey string, status int, message string) bool {
+func (r *realtimeAPIKeyFailureRecorder) EvaluateAPIKeyRulesForFailure(_ context.Context, channelID int, apiKey string, status int, message string, snapshot *biz.Channel) bool {
 	r.channelID = channelID
 	r.apiKey = apiKey
 	r.status = status
 	r.message = message
+	r.snapshot = snapshot
 	return true
 }
 
@@ -59,6 +61,7 @@ func TestRealtimeHandshakeFailureAppliesAutoDisableToSelectedChannelKey(t *testi
 	evaluateRealtimeAPIKeyFailure(ctx, recorder, target, http.StatusUnauthorized, realtimeAPIKeyFailureMessage(handshake, "upstream handshake rejected"))
 
 	require.Equal(t, 17, recorder.channelID)
+	require.Same(t, target.Channel, recorder.snapshot, "failure feedback must retain the original target snapshot")
 	require.Equal(t, "selected-provider-key", recorder.apiKey)
 	require.Equal(t, http.StatusUnauthorized, recorder.status)
 	require.Equal(t, "invalid_api_key: provider rejected the credential", recorder.message)

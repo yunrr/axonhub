@@ -1,4 +1,4 @@
-// 职责: 把逐 key 的提供商额度观测结果同步为渠道级 key 禁用记录。
+// 职责: 把 API key 与 OAuth 账户额度观察同步为既有凭证禁用记录。
 // 关联文件:
 //
 //	internal/server/biz/channel_apikey.go
@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -49,6 +50,16 @@ var errQuotaKeySnapshotStale = errors.New("channel identity changed while the qu
 // accounts.
 func quotaKeyProviderType(ch *ent.Channel) (string, bool) {
 	switch ch.Type { //nolint:exhaustive // Every other channel type is not a per-key quota provider.
+	case channel.TypeCodex:
+		return "codex", true
+	case channel.TypeClaudecode:
+		return "claudecode", true
+	case channel.TypeXaiSubscription:
+		return "xai_subscription", true
+	case channel.TypeGithubCopilot:
+		return "github_copilot", true
+	case channel.TypeAntigravity:
+		return "antigravity", true
 	case channel.TypeOpencodeGo, channel.TypeOpencodeGoAnthropic:
 		return "opencode_go", true
 	case channel.TypeZhipu, channel.TypeZhipuAnthropic:
@@ -289,7 +300,7 @@ func refreshAPIKeyQuotaOwnership(ch *ent.Channel, accounts []provider_quota.APIK
 	refreshed := make([]provider_quota.APIKeyQuota, len(accounts))
 	for i, account := range accounts {
 		clone := account
-		if record, ok := records[account.Key]; ok {
+		if record, ok := records[account.CredentialReference()]; ok {
 			clone.Disabled = true
 			clone.QuotaDisabled = record.QuotaDisabled
 		} else {
@@ -374,10 +385,8 @@ func quotaKeyIdentityUnchanged(snapshot, current *ent.Channel) bool {
 		return false
 	}
 
-	return slices.Equal(
-		snapshot.Credentials.GetAllCredentialRefs(),
-		current.Credentials.GetAllCredentialRefs(),
-	)
+	return slices.Equal(quotaCredentialRefs(snapshot), quotaCredentialRefs(current)) &&
+		reflect.DeepEqual(quotaOAuthEntries(snapshot), quotaOAuthEntries(current))
 }
 
 // reconcileQuotaKeyDisables builds the replacement disabled-key list. Non-quota
@@ -390,13 +399,13 @@ func reconcileQuotaKeyDisables(
 	now time.Time,
 ) quotaKeyReconcileResult {
 	configured := make(map[string]struct{})
-	for _, key := range ch.Credentials.GetAllCredentialRefs() {
+	for _, key := range quotaCredentialRefs(ch) {
 		configured[key] = struct{}{}
 	}
 
 	observed := make(map[string]provider_quota.APIKeyQuota, len(accounts))
 	for _, account := range accounts {
-		observed[account.Key] = account
+		observed[account.CredentialReference()] = account
 	}
 
 	result := quotaKeyReconcileResult{
@@ -451,7 +460,11 @@ func reconcileQuotaKeyDisables(
 
 	if collecting {
 		for _, account := range accounts {
-			if _, ok := kept[account.Key]; ok {
+			ref := account.CredentialReference()
+			if _, exists := configured[ref]; !exists {
+				continue
+			}
+			if _, ok := kept[ref]; ok {
 				continue
 			}
 			if account.ErrorCode != "" || account.Data.Status != "exhausted" {
@@ -459,18 +472,31 @@ func reconcileQuotaKeyDisables(
 			}
 
 			result.keys = append(result.keys, objects.DisabledAPIKey{
-				Key:           account.Key,
+				Key:           ref,
 				DisabledAt:    now,
 				ErrorCode:     0,
 				Reason:        quotaKeyDisabledReason,
 				QuotaDisabled: true,
 			})
-			result.quotaAdded = append(result.quotaAdded, account.Key)
+			result.quotaAdded = append(result.quotaAdded, ref)
 			result.changed = true
 		}
 	}
 
-	result.leavesEmpty = len(ch.Credentials.GetEnabledCredentialRefs(result.keys)) == 0
+	result.leavesEmpty = true
+	for ref := range configured {
+		disabled := false
+		for _, record := range result.keys {
+			if record.Key == ref && !record.IsExpired() {
+				disabled = true
+				break
+			}
+		}
+		if !disabled {
+			result.leavesEmpty = false
+			break
+		}
+	}
 
 	return result
 }

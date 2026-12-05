@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,6 +295,7 @@ func TestChannelService_SuccessClearsErrorCounts(t *testing.T) {
 	svc := newTestChannelService(client)
 
 	ch := createTestChannelWithAPIKeys(t, client, ctx, "test-channel", []string{"key1"})
+	svc.SetEnabledChannelsForTest([]*Channel{buildChannel(ch, nil)})
 	rule := objects.APIKeyAutoDisableRule{
 		StatusCodes: []int{401},
 		Times:       3,
@@ -306,11 +308,12 @@ func TestChannelService_SuccessClearsErrorCounts(t *testing.T) {
 
 	// Record a successful request
 	perf := &PerformanceRecord{
-		ChannelID:        ch.ID,
-		APIKey:           "key1",
-		Success:          true,
-		RequestCompleted: true,
-		EndTime:          time.Now(),
+		ChannelID:          ch.ID,
+		CredentialSnapshot: svc.GetEnabledChannel(ch.ID),
+		APIKey:             "key1",
+		Success:            true,
+		RequestCompleted:   true,
+		EndTime:            time.Now(),
 	}
 
 	svc.IncrementChannelSelection(ch.ID)
@@ -334,16 +337,248 @@ func TestChannelService_RealtimeCredentialSuccessClearsErrorCounts(t *testing.T)
 	}})
 
 	for range 2 {
-		svc.EvaluateAPIKeyRulesForFailure(ctx, ch.ID, "key1", 401, "unauthorized")
+		svc.EvaluateAPIKeyRulesForFailure(ctx, ch.ID, "key1", 401, "unauthorized", svc.GetEnabledChannel(ch.ID))
 	}
 	svc.apiKeyErrorCountsLock.Lock()
 	require.Len(t, svc.apiKeyErrorCounts[ch.ID], 1)
 	svc.apiKeyErrorCountsLock.Unlock()
 
-	svc.RecordRealtimeCredentialSuccess(ch.ID, "key1")
+	svc.RecordRealtimeCredentialSuccess(ch.ID, "key1", svc.GetEnabledChannel(ch.ID))
 	svc.apiKeyErrorCountsLock.Lock()
 	require.Empty(t, svc.apiKeyErrorCounts[ch.ID])
 	svc.apiKeyErrorCountsLock.Unlock()
+}
+
+func TestChannelService_FailureBypassRequiresCurrentSnapshot(t *testing.T) {
+	for _, kind := range []string{"key", "oauth"} {
+		t.Run(kind, func(t *testing.T) {
+			client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+			defer client.Close()
+			ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+			svc := newTestChannelService(client)
+			entity := createTestChannelWithAPIKeys(t, client, ctx, "failure-generation", []string{"a", "b"})
+			creds := credentialSelectionCredentials(kind, "a", "b")
+			entity, err := entity.Update().SetCredentials(creds).Save(ctx)
+			require.NoError(t, err)
+			old := buildChannel(entity, nil)
+			svc.SetEnabledChannelsForTest([]*Channel{old})
+
+			// The ref stays identical while its endpoint/token generation changes.
+			replacement := credentialSelectionCredentials(kind, "a", "b")
+			if kind == "oauth" {
+				replacement.OAuths[0].Credentials.AccessToken = "replacement-token"
+			}
+			entity, err = entity.Update().SetBaseURL("https://replacement.invalid").SetCredentials(replacement).Save(ctx)
+			require.NoError(t, err)
+			withGlobalAutoDisable(t, svc, ctx, entity, []objects.APIKeyAutoDisableRule{{
+				StatusCodes: []int{401}, Times: 2, Action: objects.APIKeyAutoDisableActionPermanent,
+			}})
+			current := svc.GetEnabledChannel(entity.ID)
+			forced := *current
+			forced.apiKeyOverride = "a"
+			wrongID := *current
+			wrongID.Channel = &ent.Channel{ID: entity.ID + 1}
+			for _, snapshot := range []*Channel{nil, old, &forced, &wrongID} {
+				require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "a", 401, "unauthorized", snapshot))
+			}
+			require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "unknown", 401, "unauthorized", current))
+			require.Empty(t, svc.apiKeyErrorCounts[entity.ID], "rejected identities must not create counters")
+
+			require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "a", 401, "unauthorized", current))
+			rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 2, Action: objects.APIKeyAutoDisableActionPermanent}
+			ruleKey := apiKeyRuleCounterKey("a", autoDisableScopeGlobal, 0, rule)
+			require.Equal(t, 1, svc.apiKeyErrorCounts[entity.ID][ruleKey][0])
+			for _, snapshot := range []*Channel{nil, old} {
+				require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "a", 401, "unauthorized", snapshot))
+				require.Equal(t, 1, svc.apiKeyErrorCounts[entity.ID][ruleKey][0])
+			}
+			saved, err := client.Channel.Get(ctx, entity.ID)
+			require.NoError(t, err)
+			require.Empty(t, saved.DisabledAPIKeys)
+			require.True(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "a", 401, "unauthorized", current))
+			saved, err = client.Channel.Get(ctx, entity.ID)
+			require.NoError(t, err)
+			require.Len(t, saved.DisabledAPIKeys, 1)
+			require.Equal(t, "a", saved.DisabledAPIKeys[0].Key)
+		})
+	}
+}
+
+func TestCredentialFeedback_PublicationDuringAcceptedFeedback(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "bypass", "realtime-success"} {
+		t.Run(outcome, func(t *testing.T) {
+			client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+			defer client.Close()
+			ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+			svc := newTestChannelService(client)
+			entity := createTestChannelWithAPIKeys(t, client, ctx, "feedback-interleave", []string{"a", "b"})
+			rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 3, Action: objects.APIKeyAutoDisableActionPermanent}
+			withGlobalAutoDisable(t, svc, ctx, entity, []objects.APIKeyAutoDisableRule{rule})
+			old := svc.GetEnabledChannel(entity.ID)
+			ruleKey := apiKeyRuleCounterKey("a", autoDisableScopeGlobal, 0, rule)
+			var fired atomic.Bool
+			client.Channel.Intercept(ent.InterceptFunc(func(next ent.Querier) ent.Querier {
+				return ent.QuerierFunc(func(queryCtx context.Context, query ent.Query) (ent.Value, error) {
+					value, err := next.Query(queryCtx, query)
+					if err == nil && fired.CompareAndSwap(false, true) {
+						// The public entry check has passed and its identity read completed.
+						// Publish before it can acquire the actual counter mutation lock.
+						replacement, saveErr := client.Channel.UpdateOneID(entity.ID).SetBaseURL("https://replacement.invalid").Save(ctx)
+						if saveErr != nil {
+							return nil, saveErr
+						}
+						svc.SetEnabledChannelsForTest([]*Channel{buildChannel(replacement, nil)})
+						svc.apiKeyErrorCountsLock.Lock()
+						svc.apiKeyErrorCounts[entity.ID] = map[string]map[int]int{ruleKey: {0: 2}}
+						svc.apiKeyRuleActionsInFlight[entity.ID] = map[string]bool{ruleKey: false}
+						svc.apiKeyErrorCountsLock.Unlock()
+					}
+					return value, err
+				})
+			}))
+			perf := &PerformanceRecord{ChannelID: entity.ID, APIKey: "a", CredentialSnapshot: old, ResponseStatusCode: 401, RequestCompleted: true, EndTime: time.Now()}
+			switch outcome {
+			case "success":
+				perf.Success = true
+				svc.RecordPerformance(ctx, perf)
+			case "failure":
+				svc.RecordPerformance(ctx, perf)
+			case "bypass":
+				require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, entity.ID, "a", 401, "unauthorized", old))
+			case "realtime-success":
+				svc.RecordRealtimeCredentialSuccess(entity.ID, "a", old)
+			}
+			require.True(t, fired.Load(), "must interleave after entry acceptance")
+			require.Equal(t, 2, svc.apiKeyErrorCounts[entity.ID][ruleKey][0])
+			require.False(t, svc.apiKeyRuleActionsInFlight[entity.ID][ruleKey])
+			require.Empty(t, client.Channel.GetX(ctx, entity.ID).DisabledAPIKeys)
+			if outcome == "success" || outcome == "failure" {
+				metrics, err := svc.GetChannelMetrics(ctx, entity.ID)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, metrics.SuccessCount+metrics.FailureCount)
+			}
+		})
+	}
+}
+
+func TestCredentialFeedback_CommittedReplacementBeforeCacheNotification(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		t.Run(fmt.Sprintf("named=%t", named), func(t *testing.T) {
+			svc, db, ctx, source := newOAuthRefreshTestChannel(t, named)
+			rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 1, Action: objects.APIKeyAutoDisableActionPermanent}
+			withGlobalAutoDisable(t, svc, ctx, source, []objects.APIKeyAutoDisableRule{rule})
+			old := svc.GetEnabledChannel(source.ID)
+			ref := objects.OAuthCredentialRef
+			admin := oauthRefreshSnapshot(source).Credentials
+			if named {
+				ref = "entry-a"
+				admin.OAuths[0].Credentials = oauthRefreshTestToken("replacement")
+			} else {
+				admin.OAuth = oauthRefreshTestToken("replacement")
+			}
+			db.Channel.UpdateOneID(source.ID).SetCredentials(admin).SetUpdatedAt(source.UpdatedAt).SaveX(ctx)
+			require.Same(t, old, svc.GetEnabledChannel(source.ID), "hold the old cache deliberately")
+			ruleKey := apiKeyRuleCounterKey(ref, autoDisableScopeGlobal, 0, rule)
+			svc.apiKeyErrorCounts[source.ID] = map[string]map[int]int{ruleKey: {0: 2}}
+			require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, source.ID, ref, 401, "unauthorized", old))
+			svc.RecordPerformance(ctx, &PerformanceRecord{ChannelID: source.ID, APIKey: ref, CredentialSnapshot: old, ResponseStatusCode: 401, RequestCompleted: true, EndTime: time.Now()})
+			svc.RecordPerformance(ctx, &PerformanceRecord{ChannelID: source.ID, APIKey: ref, CredentialSnapshot: old, Success: true, RequestCompleted: true, EndTime: time.Now()})
+			require.Equal(t, 2, svc.apiKeyErrorCounts[source.ID][ruleKey][0], "replacement must neither count nor clear")
+			require.Empty(t, db.Channel.GetX(ctx, source.ID).DisabledAPIKeys)
+			require.NoError(t, svc.DisableAPIKey(ctx, source.ID, ref, 401, "explicit manual action"))
+			require.Len(t, db.Channel.GetX(ctx, source.ID).DisabledAPIKeys, 1, "manual API still targets the current row")
+		})
+	}
+}
+
+func TestCredentialFeedback_FinalMutationCAS(t *testing.T) {
+	for _, action := range []objects.APIKeyAutoDisableAction{objects.APIKeyAutoDisableActionPermanent, objects.APIKeyAutoDisableActionPermanentDelete} {
+		t.Run(string(action), func(t *testing.T) {
+			svc, db, ctx, source := newOAuthRefreshTestChannel(t, true)
+			rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 1, Action: action}
+			source = db.Channel.UpdateOneID(source.ID).SetPolicies(objects.ChannelPolicies{
+				APIKeyAutoDisableMode:  objects.APIKeyAutoDisableModeCustom,
+				APIKeyAutoDisableRules: []objects.APIKeyAutoDisableRule{rule},
+			}).SaveX(ctx)
+			svc.SetEnabledChannelsForTest([]*Channel{buildChannel(source, nil)})
+			old := svc.GetEnabledChannel(source.ID)
+			admin := oauthRefreshSnapshot(source).Credentials
+			admin.OAuths[0].Credentials = oauthRefreshTestToken("admin-after-read")
+			var fired atomic.Bool
+			db.Channel.Use(func(next ent.Mutator) ent.Mutator {
+				return ent.MutateFunc(func(hookCtx context.Context, mutation ent.Mutation) (ent.Value, error) {
+					field := channel.FieldDisabledAPIKeys
+					if action == objects.APIKeyAutoDisableActionPermanentDelete {
+						field = channel.FieldCredentials
+					}
+					if _, ok := mutation.Field(field); ok && fired.CompareAndSwap(false, true) {
+						if _, err := db.Channel.UpdateOneID(source.ID).SetCredentials(admin).SetUpdatedAt(source.UpdatedAt).Save(hookCtx); err != nil {
+							return nil, err
+						}
+					}
+					return next.Mutate(hookCtx, mutation)
+				})
+			})
+			require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, source.ID, "entry-a", 401, "unauthorized", old))
+			require.True(t, fired.Load(), "must replace after identity validation and before SQL mutation")
+			stored := db.Channel.GetX(ctx, source.ID)
+			require.Equal(t, admin, stored.Credentials)
+			if action == objects.APIKeyAutoDisableActionPermanent {
+				require.Empty(t, stored.DisabledAPIKeys)
+			}
+			require.Empty(t, svc.apiKeyErrorCounts[source.ID], "stale CAS rejection cannot restore old counters")
+		})
+	}
+}
+
+func TestCredentialFeedback_KeylessFinalMutationCAS(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+	ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+	svc := newTestChannelService(client)
+	entity := createTestChannelWithAPIKeys(t, client, ctx, "keyless-cas", nil)
+	rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 1, Action: objects.APIKeyAutoDisableActionPermanent}
+	withGlobalAutoDisable(t, svc, ctx, entity, []objects.APIKeyAutoDisableRule{rule})
+	old := svc.GetEnabledChannel(entity.ID)
+	var fired atomic.Bool
+	client.Channel.Use(func(next ent.Mutator) ent.Mutator {
+		return ent.MutateFunc(func(hookCtx context.Context, mutation ent.Mutation) (ent.Value, error) {
+			if _, ok := mutation.Field(channel.FieldStatus); ok && fired.CompareAndSwap(false, true) {
+				if _, err := client.Channel.UpdateOneID(entity.ID).SetCredentials(objects.ChannelCredentials{APIKeys: []string{"replacement-key"}}).SetUpdatedAt(entity.UpdatedAt).Save(hookCtx); err != nil {
+					return nil, err
+				}
+			}
+			return next.Mutate(hookCtx, mutation)
+		})
+	})
+	svc.RecordPerformance(ctx, &PerformanceRecord{ChannelID: entity.ID, CredentialSnapshot: old, ResponseStatusCode: 401, RequestCompleted: true, EndTime: time.Now()})
+	require.True(t, fired.Load())
+	require.Equal(t, channel.StatusEnabled, client.Channel.GetX(ctx, entity.ID).Status)
+	require.Empty(t, svc.apiKeyErrorCounts[entity.ID])
+}
+
+func TestCredentialFeedback_GuardedRefreshKeepsValidFailures(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		t.Run(fmt.Sprintf("named=%t", named), func(t *testing.T) {
+			svc, db, ctx, source := newOAuthRefreshTestChannel(t, named)
+			rule := objects.APIKeyAutoDisableRule{StatusCodes: []int{401}, Times: 2, Action: objects.APIKeyAutoDisableActionPermanent}
+			withGlobalAutoDisable(t, svc, ctx, source, []objects.APIKeyAutoDisableRule{rule})
+			current := svc.GetEnabledChannel(source.ID)
+			ref := objects.OAuthCredentialRef
+			callback := svc.onTokenRefreshed(source)
+			if named {
+				ref = "entry-a"
+				callback = svc.onOAuthEntryRefreshed(source, ref)
+			}
+			require.NoError(t, callback(ctx, oauthRefreshTestToken("legitimate-rotation")))
+			require.Same(t, current, svc.GetEnabledChannel(source.ID))
+			require.False(t, svc.EvaluateAPIKeyRulesForFailure(ctx, source.ID, ref, 401, "unauthorized", current))
+			require.True(t, svc.EvaluateAPIKeyRulesForFailure(ctx, source.ID, ref, 401, "unauthorized", current))
+			stored := db.Channel.GetX(ctx, source.ID)
+			require.Len(t, stored.DisabledAPIKeys, 1)
+			require.Equal(t, ref, stored.DisabledAPIKeys[0].Key)
+		})
+	}
 }
 
 func TestChannelService_KeylessSuccessClearsOnlyKeylessCounters(t *testing.T) {
@@ -353,6 +588,7 @@ func TestChannelService_KeylessSuccessClearsOnlyKeylessCounters(t *testing.T) {
 	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
 	svc := newTestChannelService(client)
 	ch := createTestChannelWithAPIKeys(t, client, ctx, "mixed-identity", []string{"key1"})
+	svc.SetEnabledChannelsForTest([]*Channel{buildChannel(ch, nil)})
 	rule := objects.APIKeyAutoDisableRule{
 		StatusCodes: []int{429},
 		Times:       3,
@@ -370,7 +606,7 @@ func TestChannelService_KeylessSuccessClearsOnlyKeylessCounters(t *testing.T) {
 	now := time.Now()
 	svc.IncrementChannelSelection(ch.ID)
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID: ch.ID, Success: true, RequestCompleted: true, StartTime: now, EndTime: now,
+		ChannelID: ch.ID, CredentialSnapshot: svc.GetEnabledChannel(ch.ID), Success: true, RequestCompleted: true, StartTime: now, EndTime: now,
 	})
 
 	svc.apiKeyErrorCountsLock.Lock()
@@ -970,7 +1206,7 @@ func TestChannelService_ChannelAPIKeyRuleDoesNotStartConcurrentAction(t *testing
 
 	now := time.Now()
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID: ch.ID, APIKey: "key1", StartTime: now, EndTime: now,
+		ChannelID: ch.ID, CredentialSnapshot: svc.GetEnabledChannel(ch.ID), APIKey: "key1", StartTime: now, EndTime: now,
 		Success: true, RequestCompleted: true,
 	})
 
@@ -1037,7 +1273,7 @@ func TestChannelService_InheritTemporaryDisable(t *testing.T) {
 
 	now := time.Now()
 	perf := &PerformanceRecord{
-		ChannelID: ch.ID, APIKey: "key1", ResponseStatusCode: 429,
+		ChannelID: ch.ID, CredentialSnapshot: svc.GetEnabledChannel(ch.ID), APIKey: "key1", ResponseStatusCode: 429,
 		RequestCompleted: true, StartTime: now, EndTime: now,
 	}
 	svc.IncrementChannelSelection(ch.ID)
@@ -1119,7 +1355,7 @@ func TestChannelService_CustomAndGlobalCountersAreIndependent(t *testing.T) {
 	now := time.Now()
 	svc.IncrementChannelSelection(ch.ID)
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID: ch.ID, APIKey: "key1", Success: true, RequestCompleted: true, StartTime: now, EndTime: now,
+		ChannelID: ch.ID, CredentialSnapshot: svc.GetEnabledChannel(ch.ID), APIKey: "key1", Success: true, RequestCompleted: true, StartTime: now, EndTime: now,
 	})
 	svc.apiKeyErrorCountsLock.Lock()
 	defer svc.apiKeyErrorCountsLock.Unlock()
@@ -1187,7 +1423,7 @@ func TestChannelService_KeylessTemporaryDisableAndCleanup(t *testing.T) {
 	now := time.Now()
 	svc.IncrementChannelSelection(ch.ID)
 	svc.RecordPerformance(ctx, &PerformanceRecord{
-		ChannelID: ch.ID, ResponseStatusCode: 429, RequestCompleted: true, StartTime: now, EndTime: now,
+		ChannelID: ch.ID, CredentialSnapshot: svc.GetEnabledChannel(ch.ID), ResponseStatusCode: 429, RequestCompleted: true, StartTime: now, EndTime: now,
 	})
 
 	disabled, err := client.Channel.Get(ctx, ch.ID)

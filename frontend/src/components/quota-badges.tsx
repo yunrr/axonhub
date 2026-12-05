@@ -2,17 +2,19 @@
 // 关联文件:
 //   frontend/src/features/system/data/quotas.ts
 //   frontend/src/components/claude-reset-credits.tsx
-//   frontend/src/locales/en/system.json
-//   frontend/src/locales/zh-CN/system.json
+//   frontend/src/components/quota-subscriptions.tsx
+//   frontend/src/components/use-quota-reset.ts
+//   frontend/src/locales/en.json
+//   frontend/src/locales/zh.json
 // 注意事项:
 //   多密钥渠道折叠时按窗口展示可服务 key 的平均用量（最省 key 只决定重置标记），
 //   限流窗口不能相加；逐 key 明细只在展开后挂载。
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { QuotaSubscriptions } from './quota-subscriptions';
+import { useQuotaReset } from './use-quota-reset';
 import { format } from 'date-fns';
-import { useQueryClient } from '@tanstack/react-query';
-import { Loader2, RefreshCw, Zap, Battery, BatteryLow, BatteryMedium, BatteryFull, BatteryWarning, ChevronDown, ChevronRight, ArrowUpDown } from 'lucide-react';
+import { Loader2, RefreshCw, Zap, Battery, BatteryLow, BatteryMedium, BatteryFull, BatteryWarning, ArrowUpDown } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -55,8 +57,6 @@ import {
   ProviderCommandCodeQuotaData,
   CommandCodeQuotaWindow,
   ProviderOllamaQuotaData,
-  resetChannelQuotaNow,
-  checkProviderQuotas,
 } from '@/features/system/data/quotas';
 import { useGeneralSettings, useQuotaRoutingSettings, type QuotaRoutingMode } from '@/features/system/data/system';
 import { capitalizeZenmuxTier, getZenmuxMonthlyQuotaUSD, getZenmuxUsagePercentage } from '@/features/system/data/zenmux-quota-display';
@@ -950,11 +950,8 @@ function QuotaRow({
   fullWidth?: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const queryClient = useQueryClient();
-  const [isResetting, setIsResetting] = useState(false);
-  const [resetDialogOpen, setResetDialogOpen] = useState(false);
-  const [resetSubscriptionID, setResetSubscriptionID] = useState<string | undefined>(undefined);
-  const [subscriptionsExpanded, setSubscriptionsExpanded] = useState(false);
+  const { isResetting, resetDialogOpen, setResetDialogOpen, resetSubscriptionID, setResetSubscriptionID,
+    resetID, setResetID, resetQuota, resetCredits, canAttemptReset, handleResetCodexQuota, handleResetCodexQuotaClick } = useQuotaReset(channel);
   const quota = channel.quotaStatus;
 
   const status = quota.status;
@@ -966,7 +963,7 @@ function QuotaRow({
   // throttled (amber), REMOVE_ON_EXHAUSTED channels are removed once exhausted
   // (red). Without a resolvable mode the badge is omitted.
   let modeBadge: { key: string; color: string } | null = null;
-  const routingIndicator = getChannelQuotaRoutingIndicator(channel, undefined, effectiveMode, quota.limits, status);
+  const routingIndicator = channel.disabled ? undefined : getChannelQuotaRoutingIndicator(channel, undefined, effectiveMode, quota.limits, status);
   if (routingIndicator === 'exhausted') modeBadge = { key: 'quota.status.remove_on_exhausted', color: 'red' };
   else if (routingIndicator === 'backpressure') modeBadge = { key: 'quota.status.backpressure', color: 'amber' };
 
@@ -976,36 +973,6 @@ function QuotaRow({
   const batteryUnknown = percentage === undefined;
   const batteryLevel = batteryUnknown ? 'warning' : getBatteryLevel(percentage, status);
   const BatteryIcon = getBatteryIcon(batteryLevel);
-
-  const handleResetCodexQuota = async (subscriptionID?: string) => {
-    if (channel.type !== 'codex') return;
-
-    setIsResetting(true);
-    try {
-      await resetChannelQuotaNow(channel.id, subscriptionID);
-      toast.success(t('quota.codex.resetSuccess'));
-      // Trigger a backend quota refresh, then refetch the cached statuses.
-      await checkProviderQuotas();
-      await queryClient.invalidateQueries({ queryKey: ['provider-quotas'] });
-    } catch (err) {
-      toast.error(t('quota.codex.resetError'), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setIsResetting(false);
-    }
-  };
-
-  const handleResetCodexQuotaClick = () => {
-    // Multi-subscription channels must reset one subscription at a time, so
-    // ask which one instead of firing against an arbitrary account.
-    if ((channel.subscriptions?.length ?? 0) > 1) {
-      setResetSubscriptionID(channel.subscriptions![0].id);
-      setResetDialogOpen(true);
-      return;
-    }
-    void handleResetCodexQuota();
-  };
 
   const calcDurationPercent = (limit?: number, resetAfter?: number) => {
     if (limit == null || resetAfter == null || !Number.isFinite(limit) || !Number.isFinite(resetAfter) || limit <= 0) return undefined;
@@ -1132,7 +1099,8 @@ function QuotaRow({
             {channel.name}
           </span>
         </div>
-        <div className='ml-2 flex shrink-0 items-center gap-1.5'>
+        <div className='ml-2 flex shrink-0 flex-wrap justify-end gap-1.5'>
+          {channel.disabled && <Badge variant='outline'>{t(channel.quotaDisabled ? 'quota.label.quota_disabled' : 'quota.label.account_disabled')}</Badge>}
           <Badge
             variant={status === 'exhausted' ? 'destructive' : 'outline'}
             className={status === 'available' ? BADGE_COLOR_CLASSES.green : status === 'warning' ? BADGE_COLOR_CLASSES.amber : ''}
@@ -1280,7 +1248,13 @@ function QuotaRow({
                   </div>
                 )}
 
-                <ClaudeResetCredits channelID={channel.id} resets={qd._resets} />
+                {(channel.subscriptions?.length ?? 0) < 2 && (
+                  <ClaudeResetCredits
+                    channelID={channel.channelID ?? channel.id}
+                    subscriptionID={channel.subscriptionID}
+                    resets={channel.subscriptions?.length === 1 ? channel.subscriptions[0].quotaStatus.quotaData?._resets : qd._resets}
+                  />
+                )}
 
                 {(quota.nextResetAt || qd.representative_claim) && (
                   <div className='text-muted-foreground flex items-center justify-between pt-1 text-[11px]'>
@@ -1445,7 +1419,6 @@ function QuotaRow({
               ? t('quota.codex.resetCreditExpiringSoon', { time: formatResetCreditRemaining(expiringSoonReset.expiresAt) })
               : undefined;
             const hasResetInfo = qd._resets?.supported === true && !qd._resets.error;
-            const canAttemptReset = qd._resets?.supported === true && (Boolean(qd._resets.error) || availableResetCount > 0);
             return (
               <>
                 {quota.limits
@@ -1489,7 +1462,6 @@ function QuotaRow({
                     );
                   })}
 
-                {!isSubscription && (
                 <div className='border-border/60 space-y-2 border-t border-dashed pt-3'>
                   <div className='flex items-center justify-between text-xs'>
                     <span className='text-muted-foreground font-medium'>{t('quota.codex.availableResets')}</span>
@@ -1524,32 +1496,48 @@ function QuotaRow({
                         {t('quota.codex.resetNow')}
                       </Button>
                       <Dialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
-                        <DialogContent className='sm:max-w-md'>
+                        <DialogContent className='min-w-0 grid-cols-[minmax(0,1fr)] sm:max-w-md'>
                           <DialogHeader>
-                            <DialogTitle>{t('quota.codex.resetSelectTitle')}</DialogTitle>
-                            <DialogDescription>{t('quota.codex.resetSelectDescription')}</DialogDescription>
+                            <DialogTitle>{t(isSubscription || (channel.subscriptions?.length ?? 0) < 2 ? 'quota.codex.availableResets' : 'quota.codex.resetSelectTitle')}</DialogTitle>
+                            <DialogDescription>{t(isSubscription || (channel.subscriptions?.length ?? 0) < 2 ? 'quota.codex.resetNow' : 'quota.codex.resetSelectDescription')}</DialogDescription>
                           </DialogHeader>
-                          <Select value={resetSubscriptionID} onValueChange={setResetSubscriptionID}>
-                            <SelectTrigger>
-                              <SelectValue placeholder={t('quota.codex.resetSelectPlaceholder')} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {(channel.subscriptions ?? []).map((subscription) => (
-                                <SelectItem key={subscription.id} value={subscription.id}>
-                                  {subscription.name || subscription.id}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                          {(channel.subscriptions?.length ?? 0) > 1 && (
+                            <Select value={resetSubscriptionID ?? ''} onValueChange={(value) => { setResetSubscriptionID(value); setResetID(undefined); }}>
+                              <SelectTrigger className='w-full min-w-0 [&>span]:truncate' aria-label={t('quota.codex.resetSelectPlaceholder')}>
+                                <SelectValue placeholder={t('quota.codex.resetSelectPlaceholder')} />
+                              </SelectTrigger>
+                              <SelectContent className='max-w-[calc(100vw-2rem)]'>
+                                {(channel.subscriptions ?? []).map((subscription) => (
+                                  <SelectItem key={subscription.id} value={subscription.subscriptionID!}>
+                                    {subscription.name || subscription.subscriptionID}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          )}
+                          {resetCredits.length > 0 && (
+                            <Select value={resetID ?? ''} onValueChange={setResetID}>
+                              <SelectTrigger className='w-full min-w-0 [&>span]:truncate' aria-label={t('quota.codex.availableResets')}>
+                                <SelectValue placeholder={t('quota.codex.availableResets')} />
+                              </SelectTrigger>
+                              <SelectContent className='max-w-[calc(100vw-2rem)]'>
+                                {resetCredits.map((reset) => (
+                                  <SelectItem key={reset.id} value={reset.id}>
+                                    {reset.title || reset.id}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          )}
                           <DialogFooter>
                             <Button variant='outline' onClick={() => setResetDialogOpen(false)}>
                               {t('quota.codex.resetCancel')}
                             </Button>
                             <Button
-                              disabled={isResetting || !resetSubscriptionID}
+                              disabled={isResetting || !resetQuota || (resetCredits.length > 0 ? !resetID : !resetQuota.quotaStatus.quotaData?._resets?.error)}
                               onClick={() => {
                                 setResetDialogOpen(false);
-                                void handleResetCodexQuota(resetSubscriptionID);
+                                void handleResetCodexQuota({ subscriptionID: resetSubscriptionID, resetID });
                               }}
                             >
                               {isResetting ? <Loader2 className='mr-1.5 h-3.5 w-3.5 animate-spin' /> : <Zap className='mr-1.5 h-3.5 w-3.5' />}
@@ -1561,7 +1549,6 @@ function QuotaRow({
                     </div>
                   )}
                 </div>
-                )}
               </>
             );
           })()}
@@ -2963,32 +2950,9 @@ function QuotaRow({
         </div>
       )}
 
-      {channel.subscriptions && channel.subscriptions.length > 0 && (
-        <div className='ml-6 mt-3'>
-          <button
-            type='button'
-            className='text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-xs font-medium transition-colors'
-            onClick={() => setSubscriptionsExpanded((expanded) => !expanded)}
-            aria-expanded={subscriptionsExpanded}
-            title={t('quota.label.toggle_subscriptions')}
-          >
-            {subscriptionsExpanded ? <ChevronDown className='h-3.5 w-3.5' /> : <ChevronRight className='h-3.5 w-3.5' />}
-            {t('quota.label.subscription_count', { count: channel.subscriptions.length })}
-          </button>
-          {subscriptionsExpanded && (
-            <div className='border-border/60 mt-2 border-l pl-3'>
-              {channel.subscriptions.map((subscription) => (
-                <QuotaRow
-                  key={subscription.id}
-                  channel={subscription}
-                  effectiveMode={null}
-                  isSubscription
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      <QuotaSubscriptions subscriptions={channel.subscriptions} renderRow={(subscription) => (
+        <QuotaRow key={subscription.id} channel={subscription} effectiveMode={null} isSubscription />
+      )} />
 
       {quota.apiKeyQuotas.length < 2 &&
         (channel.type === 'deepseek' ||

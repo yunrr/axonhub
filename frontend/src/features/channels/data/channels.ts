@@ -9,6 +9,7 @@ import { useSelectedProjectId } from '@/stores/projectStore';
 import { useErrorHandler } from '@/hooks/use-error-handler';
 import { mergeChannelSettingsForUpdate } from '../utils/merge';
 import { shouldNotifyChannelQueryError } from './channel-query-error';
+import { toChannelOAuthInput } from './oauth-entries';
 import {
   Channel,
   ChannelConnection,
@@ -1722,7 +1723,7 @@ export function useCreateChannel() {
 
   return useMutation({
     mutationFn: async (input: CreateChannelInput) => {
-      const data = await graphqlRequest<{ createChannel: Channel }>(CREATE_CHANNEL_MUTATION, { input });
+      const data = await graphqlRequest<{ createChannel: Channel }>(CREATE_CHANNEL_MUTATION, { input: toChannelOAuthInput(input) });
       return channelSchema.parse(data.createChannel);
     },
     onSuccess: () => {
@@ -1743,7 +1744,7 @@ export function useDuplicateChannel() {
 
   return useMutation({
     mutationFn: async ({ sourceID, input }: { sourceID: string; input: CreateChannelInput }) => {
-      const data = await graphqlRequest<{ duplicateChannel: Channel }>(DUPLICATE_CHANNEL_MUTATION, { sourceID, input });
+      const data = await graphqlRequest<{ duplicateChannel: Channel }>(DUPLICATE_CHANNEL_MUTATION, { sourceID, input: toChannelOAuthInput(input) });
       return channelSchema.parse(data.duplicateChannel);
     },
     onSuccess: () => {
@@ -1780,7 +1781,7 @@ export function useBulkCreateChannels() {
   return useMutation({
     mutationFn: async (input: BulkCreateChannelsInput) => {
       try {
-        const data = await graphqlRequest<{ bulkCreateChannels: Channel[] }>(BULK_CREATE_CHANNELS_MUTATION, { input });
+        const data = await graphqlRequest<{ bulkCreateChannels: Channel[] }>(BULK_CREATE_CHANNELS_MUTATION, { input: toChannelOAuthInput(input) });
         return data.bulkCreateChannels.map((ch) => channelSchema.parse(ch));
       } catch (error) {
         handleError(error, { context: 'Batch Create Channels' });
@@ -1796,7 +1797,7 @@ export function useBulkCreateChannels() {
 }
 
 async function updateChannelRequest(id: string, input: UpdateChannelInput): Promise<Channel> {
-  const data = await graphqlRequest<{ updateChannel: Channel }>(UPDATE_CHANNEL_MUTATION, { id, input });
+  const data = await graphqlRequest<{ updateChannel: Channel }>(UPDATE_CHANNEL_MUTATION, { id, input: toChannelOAuthInput(input) });
   return channelSchema.parse(data.updateChannel);
 }
 

@@ -37,6 +37,10 @@ func (svc *ChannelService) DisableAPIKey(
 	reason string,
 	expiresAt ...*time.Time,
 ) error {
+	return svc.disableAPIKey(ctx, channelID, key, errorCode, reason, nil, expiresAt...)
+}
+
+func (svc *ChannelService) disableAPIKey(ctx context.Context, channelID int, key string, errorCode int, reason string, feedback *PerformanceRecord, expiresAt ...*time.Time) error {
 	if key == "" {
 		return fmt.Errorf("api key cannot be empty")
 	}
@@ -48,6 +52,11 @@ func (svc *ChannelService) DisableAPIKey(
 	ch, err := svc.entFromContext(ctx).Channel.Get(ctx, channelID)
 	if err != nil {
 		return fmt.Errorf("failed to get channel: %w", err)
+	}
+
+	guard, err := svc.credentialFeedbackMutationPredicates(ctx, feedback, ch)
+	if err != nil {
+		return err
 	}
 
 	// 检查 key 是否在 credentials 中。OAuth 渠道用固定的 OAuthCredentialRef 作为
@@ -106,7 +115,7 @@ func (svc *ChannelService) DisableAPIKey(
 
 	// 更新 channel
 	update := svc.entFromContext(ctx).Channel.UpdateOneID(channelID).
-		SetDisabledAPIKeys(newDisabledKeys)
+		Where(guard...).SetDisabledAPIKeys(newDisabledKeys)
 
 	// 如果没有可用 key 了，禁用整个 channel
 	channelDisabled := len(enabledKeys) == 0
@@ -136,7 +145,7 @@ func (svc *ChannelService) DisableAPIKey(
 	}
 
 	if _, err := update.Save(ctx); err != nil {
-		return fmt.Errorf("failed to disable api key: %w", err)
+		return fmt.Errorf("failed to disable api key: %w", staleCredentialMutation(err, feedback))
 	}
 
 	log.Info(ctx, "API key disabled",
@@ -331,6 +340,10 @@ type DeleteDisabledAPIKeysResult struct {
 // It ensures at least one API key remains. OAuth channels can delete named
 // credential entries; a legacy single-OAuth channel keeps its one credential.
 func (svc *ChannelService) DeleteDisabledAPIKeys(ctx context.Context, channelID int, keys []string) (*DeleteDisabledAPIKeysResult, error) {
+	return svc.deleteDisabledAPIKeys(ctx, channelID, keys, nil)
+}
+
+func (svc *ChannelService) deleteDisabledAPIKeys(ctx context.Context, channelID int, keys []string, feedback *PerformanceRecord) (*DeleteDisabledAPIKeysResult, error) {
 	if len(keys) == 0 {
 		return &DeleteDisabledAPIKeysResult{Success: true}, nil
 	}
@@ -343,6 +356,10 @@ func (svc *ChannelService) DeleteDisabledAPIKeys(ctx context.Context, channelID 
 		return nil, fmt.Errorf("failed to get channel: %w", err)
 	}
 
+	guard, err := svc.credentialFeedbackMutationPredicates(ctx, feedback, ch)
+	if err != nil {
+		return nil, err
+	}
 	keysToDelete := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		keysToDelete[k] = struct{}{}
@@ -465,12 +482,12 @@ func (svc *ChannelService) DeleteDisabledAPIKeys(ctx context.Context, channelID 
 	}
 
 	update := svc.entFromContext(ctx).Channel.UpdateOneID(channelID).
-		SetDisabledAPIKeys(newDisabledKeys).
+		Where(guard...).SetDisabledAPIKeys(newDisabledKeys).
 		SetCredentials(newCredentials)
 	update = applyRecoveredChannelStatus(ctx, update, ch, newCredentials, newDisabledKeys)
 
 	if _, err := update.Save(ctx); err != nil {
-		return nil, fmt.Errorf("failed to delete disabled api keys: %w", err)
+		return nil, fmt.Errorf("failed to delete disabled api keys: %w", staleCredentialMutation(err, feedback))
 	}
 
 	log.Info(ctx, "Disabled API keys deleted",

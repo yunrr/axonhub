@@ -28,6 +28,7 @@ let keep = 20;
 let threshold = 0.7;
 let canWrite = false;
 let busy = false;
+let refreshVersion = 0;
 
 if (!axonhub) {
   status.textContent = "AxonHub bridge did not load";
@@ -68,14 +69,27 @@ async function load() {
 }
 
 async function refresh() {
-  const items = await listRecords();
-  const visible = items.filter((item) => parseRecord(item.value));
-  visible.sort((a, b) => String(b.key).localeCompare(String(a.key)));
-  count.textContent = visible.length === 0 ? "" : text.count(visible.length, keep);
-  list.replaceChildren();
-  empty.hidden = visible.length > 0;
-  for (const item of visible) {
-    list.append(renderItem(item));
+  const version = ++refreshVersion;
+  status.textContent = text.loading;
+  try {
+    const items = await listRecords();
+    // A newer refresh owns the list and status, including after a deletion.
+    if (version !== refreshVersion) {
+      return;
+    }
+    const visible = items.filter((item) => parseRecord(item.value));
+    visible.sort((a, b) => String(b.key).localeCompare(String(a.key)));
+    count.textContent = visible.length === 0 ? "" : text.count(visible.length, keep);
+    list.replaceChildren();
+    empty.hidden = visible.length > 0;
+    for (const item of visible) {
+      list.append(renderItem(item));
+    }
+    status.textContent = "";
+  } catch (error) {
+    if (version === refreshVersion) {
+      throw error;
+    }
   }
 }
 

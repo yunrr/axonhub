@@ -113,6 +113,8 @@ func TestClaudeCodeCatalogChannelCredentials(t *testing.T) {
 	ctx := authz.WithSystemBypass(t.Context(), "test-claude-catalog")
 	db := enttest.NewEntClient(t, "sqlite3", "file:"+url.QueryEscape(t.Name())+"?mode=memory&_fk=0")
 	defer db.Close()
+	svc := NewChannelServiceForTest(db)
+	defer svc.Stop()
 	stored := objects.ChannelCredentials{OAuth: &objects.OAuthCredentials{AccessToken: "account-a"}}
 	ch := db.Channel.Create().SetName("saved").SetType(channel.TypeClaudecode).SetBaseURL(claudeCodeAPI).
 		SetCredentials(stored).SetSupportedModels([]string{"old", "manual"}).SetManualModels([]string{"manual"}).SetDefaultTestModel("old").SaveX(ctx)
@@ -127,7 +129,7 @@ func TestClaudeCodeCatalogChannelCredentials(t *testing.T) {
 		account := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		return claudeCatalogResponse(200, fmt.Sprintf(`{"data":[{"id":%q}],"has_more":false}`, account)), nil
 	})})
-	svc := &ChannelService{AbstractService: &AbstractService{db: db}, httpClient: client}
+	svc.httpClient = client
 	fetcher := NewModelFetcher(client, svc)
 	input := FetchModelsInput{ChannelType: ch.Type.String(), BaseURL: ch.BaseURL, ChannelID: &ch.ID}
 	for _, tt := range []struct {

@@ -1,99 +1,162 @@
-import { NamedOAuthCredentials, OAUTH_CREDENTIAL_REF } from './schema';
+// 职责: 归一化、校验和映射个人 OAuth 订阅，供渠道表单与凭证管理复用。
+// 关联文件:
+//   frontend/src/features/channels/data/schema.ts
+//   frontend/src/features/channels/data/channels.ts
+//   frontend/src/features/channels/hooks/use-oauth-subscriptions.ts
+//   frontend/src/features/channels/components/channels-api-key-management-dialog.tsx
+// 注意事项: 旧单订阅迁移沿用哨兵 ID；内部 ID、名称和 ProjectID 不作为认证 token。
+//   accountID 仅用于本地导入/预览；GraphQL 写入在发送边界按输入字段映射。
+import { nanoid } from 'nanoid';
+import { namedOAuthCredentialsSchema, type ChannelCredentials, type NamedOAuthCredentials, type OAuthCredentials, OAUTH_CREDENTIAL_REF } from './schema';
 
-// Channel types whose credentials are always OAuth subscriptions.
 export const ALWAYS_OAUTH_CHANNEL_TYPES = ['antigravity', 'github_copilot', 'xai_subscription'];
 
 export function newOAuthEntryID() {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return `oauth-${crypto.randomUUID()}`;
-  }
-  return `oauth-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `oauth-${nanoid()}`;
 }
 
-/** Normalize an expires_at value (epoch seconds/millis or ISO string) into an RFC3339 string. */
+/** Normalize epoch seconds/millis or an ISO expiry to RFC3339. */
 export function normalizeExpiresAt(value: unknown): string | undefined {
   if (value === null || value === undefined || value === '') return undefined;
-  if (typeof value === 'number' || /^\d{10,13}$/.test(String(value))) {
-    const num = Number(value);
-    const ms = num < 1e12 ? num * 1000 : num;
-    const date = new Date(ms);
-    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-  }
-  if (typeof value === 'string') {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-  }
-  return undefined;
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const epoch = typeof value === 'number' || /^\d{10,13}$/.test(value);
+  const date = epoch ? new Date(Number(value) < 1e12 ? Number(value) * 1000 : Number(value)) : new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-/**
- * Parse one imported subscription: an OAuth credentials JSON (auth.json style)
- * or the Antigravity "refreshToken|projectID" composite.
- */
+function objectOf(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** Import OAuth JSON, original CLI auth.json, or Antigravity refreshToken|projectID. */
 export function parseOAuthCredentialText(
   text: string
 ): { entry: NamedOAuthCredentials } | { error: 'invalid_json' | 'missing_token' | 'invalid_format' } {
   const trimmed = text.trim();
   if (trimmed.startsWith('{')) {
-    let obj: Record<string, unknown>;
+    let decoded: unknown;
     try {
-      obj = JSON.parse(trimmed);
+      decoded = JSON.parse(trimmed);
     } catch {
       return { error: 'invalid_json' };
     }
-    const accessToken = (obj.access_token ?? obj.accessToken) as string | undefined;
-    const refreshToken = (obj.refresh_token ?? obj.refreshToken) as string | undefined;
-    if (!accessToken && !refreshToken) {
-      return { error: 'missing_token' };
-    }
-    const name = ((obj.email ?? obj.account_id ?? obj.accountID ?? obj.project_id ?? obj.projectID) as string | undefined) || undefined;
+    const obj = objectOf(decoded);
+    if (!obj) return { error: 'invalid_format' };
+    const tokens = objectOf(obj.tokens) ?? obj;
+    const accessToken = textOf(tokens.access_token ?? tokens.accessToken);
+    const refreshToken = textOf(tokens.refresh_token ?? tokens.refreshToken);
+    if (!accessToken && !refreshToken) return { error: 'missing_token' };
+    const accountID = textOf(tokens.account_id ?? tokens.accountID ?? obj.account_id ?? obj.accountID);
+    const projectId = textOf(obj.project_id ?? obj.projectID);
     return {
       entry: {
         id: newOAuthEntryID(),
-        name,
-        projectId: ((obj.project_id ?? obj.projectID) as string | undefined) || undefined,
+        name: textOf(obj.email) ?? accountID ?? projectId,
+        projectId,
         credentials: {
-          accessToken: accessToken || undefined,
-          refreshToken: refreshToken || undefined,
-          clientID: ((obj.client_id ?? obj.clientID) as string | undefined) || undefined,
-          expiresAt: normalizeExpiresAt(obj.expires_at ?? obj.expiry ?? obj.expiresAt),
-          tokenType: ((obj.token_type ?? obj.tokenType) as string | undefined) || undefined,
-          scopes: Array.isArray(obj.scopes) ? (obj.scopes as string[]) : undefined,
+          accessToken,
+          refreshToken,
+          accountID,
+          clientID: textOf(tokens.client_id ?? tokens.clientID),
+          expiresAt: normalizeExpiresAt(tokens.expires_at ?? tokens.expiry ?? tokens.expiresAt ?? obj.expires_at ?? obj.expiry ?? obj.expiresAt),
+          tokenType: textOf(tokens.token_type ?? tokens.tokenType),
+          scopes: Array.isArray(tokens.scopes) && tokens.scopes.every((scope) => typeof scope === 'string') ? tokens.scopes : undefined,
         },
       },
     };
   }
-
-  const sep = trimmed.indexOf('|');
-  if (sep > 0 && !trimmed.includes(' ')) {
-    const refreshToken = trimmed.slice(0, sep);
-    const projectId = trimmed.slice(sep + 1);
-    if (refreshToken && projectId) {
-      return { entry: { id: newOAuthEntryID(), name: projectId, projectId, credentials: { refreshToken } } };
-    }
+  const parts = trimmed.split('|');
+  if (parts.length === 2 && parts.every((part) => part.length > 0 && !/\s/.test(part))) {
+    const [refreshToken, projectId] = parts;
+    return { entry: { id: newOAuthEntryID(), name: projectId, projectId, credentials: { refreshToken } } };
   }
-
   return { error: 'invalid_format' };
 }
 
-/** Stable fingerprint of a credential entry for de-duplication. */
 export function credentialTokenOf(entry: NamedOAuthCredentials): string {
   return `${entry.credentials?.refreshToken ?? ''}|${entry.credentials?.accessToken ?? ''}|${entry.projectId ?? ''}`;
 }
 
-/**
- * Wrap the legacy single-OAuth credential (stored in the apiKey field) into a
- * named entry carrying the backend sentinel ref, so existing disable records
- * keep matching after the channel migrates to the oauths layout.
- */
+/** Keep the disable bookkeeping ref when moving a legacy subscription into oauths. */
 export function buildLegacyOAuthEntry(apiKey: string | null | undefined): NamedOAuthCredentials | undefined {
-  const trimmed = apiKey?.trim();
-  if (!trimmed) {
-    return undefined;
+  if (!apiKey?.trim()) return undefined;
+  const parsed = parseOAuthCredentialText(apiKey);
+  return 'error' in parsed ? undefined : { ...parsed.entry, id: OAUTH_CREDENTIAL_REF };
+}
+
+export function appendOAuthEntry(existing: NamedOAuthCredentials[] | null | undefined, apiKey: string | null | undefined, raw: string) {
+  const parsed = parseOAuthCredentialText(raw);
+  if ('error' in parsed) return { status: 'invalid' as const };
+  const legacy = existing?.length ? undefined : buildLegacyOAuthEntry(apiKey);
+  const entries = legacy ? [legacy] : existing ?? [];
+  if (entries.some((entry) => credentialTokenOf(entry) === credentialTokenOf(parsed.entry))) {
+    return { status: 'duplicate' as const };
   }
-  const parsed = parseOAuthCredentialText(trimmed);
-  if ('error' in parsed) {
-    return undefined;
+  return { status: 'added' as const, entries: [...entries, parsed.entry], migratedLegacy: !!legacy };
+}
+
+/** Validate named drafts without regenerating stable IDs or changing echoed metadata. */
+export function normalizeOAuthEntries(entries: NamedOAuthCredentials[] | null | undefined): NamedOAuthCredentials[] | null | undefined {
+  if (!entries) return entries;
+  const ids = new Set<string>();
+  return entries.map((entry) => {
+    const parsed = namedOAuthCredentialsSchema.safeParse(entry);
+    if (!parsed.success || !entry.id.trim() || ids.has(entry.id) ||
+      !(textOf(entry.credentials?.accessToken) || textOf(entry.credentials?.refreshToken))) {
+      throw new Error('channels.dialogs.oauth.errors.credentialsInvalid');
+    }
+    ids.add(entry.id);
+    return { ...entry, credentials: { ...entry.credentials } };
+  });
+}
+
+/** Wire shape for catalog previews and credential JSON copies; never include the entry ID. */
+export function oauthEntryCredentialJSON(entry: NamedOAuthCredentials): string {
+  const credentials = entry.credentials;
+  return JSON.stringify({
+    access_token: credentials?.accessToken,
+    refresh_token: credentials?.refreshToken,
+    account_id: credentials?.accountID,
+    client_id: credentials?.clientID,
+    expires_at: credentials?.expiresAt,
+    token_type: credentials?.tokenType,
+    scopes: credentials?.scopes,
+    project_id: entry.projectId,
+  });
+}
+
+function toOAuthCredentialsInput(credentials: OAuthCredentials | null | undefined): Omit<OAuthCredentials, 'accountID'> | null | undefined {
+  if (credentials == null) return credentials;
+  const fields = ['accessToken', 'refreshToken', 'clientID', 'expiresAt', 'tokenType', 'scopes'] as const;
+  return Object.fromEntries(fields.filter((field) => Object.hasOwn(credentials, field)).map((field) => [field, credentials[field]]));
+}
+
+/** Project local OAuth drafts to the GraphQL input contract only at the write boundary. */
+export function toChannelOAuthInput<T extends object>(input: T): T {
+  if (!('credentials' in input) || input.credentials == null) return input;
+  const credentials = input.credentials as ChannelCredentials;
+  if (!Object.hasOwn(credentials, 'oauth') && !Object.hasOwn(credentials, 'oauths')) return input;
+  const mapped = { ...credentials };
+  if (Object.hasOwn(credentials, 'oauth')) mapped.oauth = toOAuthCredentialsInput(credentials.oauth);
+  if (Object.hasOwn(credentials, 'oauths')) {
+    mapped.oauths = credentials.oauths?.map((entry) => {
+      const fields = ['id', 'name', 'projectId'] as const;
+      const named = Object.fromEntries(fields.filter((field) => Object.hasOwn(entry, field)).map((field) => [field, entry[field]])) as NamedOAuthCredentials;
+      if (Object.hasOwn(entry, 'credentials')) named.credentials = toOAuthCredentialsInput(entry.credentials);
+      return named;
+    }) ?? credentials.oauths;
   }
-  return { ...parsed.entry, id: OAUTH_CREDENTIAL_REF };
+  return { ...input, credentials: mapped };
+}
+
+/** Third-party mode must not revive inherited official subscriptions on save. */
+export function withoutOAuthSubscriptions<T extends object>(credentials: T): T {
+  const { oauths: _entries, oauth: _legacy, isOAuth: _official, ...plain } = credentials as T & {
+    oauths?: NamedOAuthCredentials[] | null; oauth?: unknown; isOAuth?: boolean;
+  };
+  return plain as T;
 }

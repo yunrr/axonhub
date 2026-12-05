@@ -1,3 +1,5 @@
+import { protocolOf } from "./protocol.js";
+
 const copy = {
   en: {
     title: "Jev Guard",
@@ -133,8 +135,7 @@ export function reasonText(reason, locale) {
 }
 
 export function protocolName(config) {
-  const src = config || {};
-  return src.protocol === "openai/chat_completions" ? "openai/chat_completions" : "systemone";
+  return protocolOf(config?.protocol);
 }
 
 export function viewPolicy(config) {

@@ -15,6 +15,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/looplj/axonhub/internal/authz"
+	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
 	entchannel "github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/ent/enttest"
@@ -30,6 +31,32 @@ import (
 	"github.com/looplj/axonhub/llm/transformer"
 	"github.com/looplj/axonhub/llm/transformer/anthropic"
 )
+
+func TestCredentialSelection_NamedOAuthRetryRefreshUsesNewSnapshot(t *testing.T) {
+	ctx, client := setupTest(t)
+	ctx = contexts.EnsureContainer(ctx)
+	svc := newTestChannelServiceForChannels(client)
+	credentials := objects.ChannelCredentials{OAuths: []objects.NamedOAuthCredentials{
+		{ID: "retry-a", Credentials: &objects.OAuthCredentials{AccessToken: "synthetic-token-a", RefreshToken: "synthetic-refresh-a", ExpiresAt: time.Now().Add(time.Hour)}},
+		{ID: "retry-b", Credentials: &objects.OAuthCredentials{AccessToken: "synthetic-token-b", RefreshToken: "synthetic-refresh-b", ExpiresAt: time.Now().Add(time.Hour)}},
+	}}
+	entity := createRetryGuardChannel(t, ctx, client, "named-oauth-retry", credentials)
+	entity = client.Channel.UpdateOneID(entity.ID).SetType(entchannel.TypeCodex).
+		SetBaseURL("https://synthetic.invalid/backend-api/codex").
+		SetSettings(&objects.ChannelSettings{APIKeyStrategy: lo.ToPtr(objects.APIKeyStrategyPriority)}).SaveX(ctx)
+	old := retryGuardSnapshot(t, ctx, svc, entity.ID)
+	require.Equal(t, "synthetic-token-a", authorizationCredential(t, ctx, old))
+	client.Channel.UpdateOneID(entity.ID).SetDisabledAPIKeys([]objects.DisabledAPIKey{{Key: "retry-a"}}).SaveX(ctx)
+	processor := newRetryGuardTransformer(svc, old, "retry-a")
+	require.NoError(t, processor.PrepareForRetry(ctx))
+	fresh := processor.state.CurrentCandidate.Channel
+	require.NotSame(t, old, fresh)
+	require.Equal(t, "synthetic-token-b", authorizationCredential(t, ctx, fresh))
+	ref, ok := contexts.GetChannelAPIKey(ctx)
+	require.True(t, ok)
+	require.Equal(t, "retry-b", ref)
+	require.Equal(t, "synthetic-token-a", authorizationCredential(t, ctx, old), "old endpoint/provider remains on its own credential generation")
+}
 
 // mockTransformer is a simple mock transformer for testing.
 type mockTransformer struct {

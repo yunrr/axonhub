@@ -17,10 +17,25 @@ generate-openapi:
 	cd internal/server/gql/openapi && go generate
 	@echo "Generation completed!"
 
-# Build the backend application
+# Build the backend application.
+# BACKEND_OUTPUT overrides the binary name or path and wins over the
+# platform suffix. Otherwise the name is axonhub, plus .exe when the
+# effective GOOS is windows, so Windows keeps producing a usable exe
+# while other platforms follow the plain CI/goreleaser name.
+# GOOS follows make's usual command-line or environment variable, which
+# make already passes to the recipe; a blank or unset GOOS falls back to
+# the host `go env GOOS`. Detection is lazy, so other targets never call go.
+# Examples:
+#   make build-backend
+#   make build-backend GOOS=linux
+#   make build-backend GOOS=windows BACKEND_OUTPUT=dist/axonhub.exe
+#   make build-backend BACKEND_OUTPUT="dist/my axonhub"
+BACKEND_GOOS_FALLBACK = $(shell go env GOOS)
+BACKEND_GOOS = $(if $(strip $(GOOS)),$(strip $(GOOS)),$(BACKEND_GOOS_FALLBACK))
+BACKEND_OUTPUT ?= axonhub$(if $(filter windows,$(BACKEND_GOOS)),.exe)
 build-backend:
 	@echo "Building axonhub backend..."
-	go build -ldflags "-s -w" -tags=nomsgpack -o axonhub.exe ./cmd/axonhub
+	go build -ldflags "-s -w" -tags=nomsgpack -o "$(BACKEND_OUTPUT)" ./cmd/axonhub
 	@echo "Backend build completed!"
 
 # Build the frontend application

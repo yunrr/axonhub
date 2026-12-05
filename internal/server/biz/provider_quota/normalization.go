@@ -137,7 +137,7 @@ func normalizeQuotaLimits(limits []QuotaLimitStatus, now time.Time) []QuotaLimit
 		// collapse into a single limit and the capacity of the healthier
 		// account would be lost.
 		identity := strings.Join([]string{
-			string(limit.Type), limit.Window, limit.AvailabilityGroup, limit.Account,
+			string(limit.Type), limit.Window, limit.AvailabilityGroup, limit.Account, limit.AccountRef,
 		}, "\x00")
 		if index, ok := indexes[identity]; ok {
 			mergeQuotaLimit(&normalized[index], limit)

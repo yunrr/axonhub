@@ -138,9 +138,24 @@ func TestLocalAdmissionDoesNotAdvanceCredentialDisableRules(t *testing.T) {
 	saved, err := client.Channel.Get(ctx, entity.ID)
 	require.NoError(t, err)
 	require.Empty(t, saved.DisabledAPIKeys)
-	// A real upstream rejection must still count. Two real failures, not local
-	// rejections, are required to reach the configured threshold.
 	upstreamErr := &httpclient.Error{StatusCode: 429, Body: []byte(`{"error":{"message":"upstream limit"}}`)}
+	// The in-flight candidate still owns the old endpoint snapshot. A same-key
+	// replacement must not receive the old attempt's failure or counter updates.
+	entity, err = entity.Update().SetBaseURL("https://replacement.invalid").Save(ctx)
+	require.NoError(t, err)
+	current := &biz.Channel{Channel: entity}
+	svc.SetEnabledChannelsForTest([]*biz.Channel{current})
+	for range 2 {
+		maybeEvaluateChannelAPIKeyRulesOnFailure(ctx, outbound, upstreamErr)
+	}
+	state.CurrentCandidate = nil
+	maybeEvaluateChannelAPIKeyRulesOnFailure(ctx, outbound, upstreamErr)
+	saved, err = client.Channel.Get(ctx, entity.ID)
+	require.NoError(t, err)
+	require.Empty(t, saved.DisabledAPIKeys)
+	state.CurrentCandidate = &ChannelModelsCandidate{Channel: current}
+	// Two current upstream failures are still required to reach the threshold;
+	// local admission, missing candidates and stale attempts cannot advance it.
 	maybeEvaluateChannelAPIKeyRulesOnFailure(ctx, outbound, upstreamErr)
 	saved, err = client.Channel.Get(ctx, entity.ID)
 	require.NoError(t, err)

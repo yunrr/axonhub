@@ -113,6 +113,12 @@ type QuotaLimitStatus struct {
 	// label and never holds a credential.
 	Account string `json:"account,omitempty"`
 
+	// AccountRef is an opaque observation identity, never an authentication ref.
+	// It keeps every account's windows together before alternatives are ORed.
+	// AccountStatus preserves provider-level denials and status-only observations.
+	AccountRef    string `json:"account_ref,omitempty"`
+	AccountStatus string `json:"account_status,omitempty"`
+
 	// PeriodStart is the beginning of the window UsageRatio covers. Checkers
 	// fill it whenever the window length is known (either reported by the
 	// provider or fixed by the plan); it is what makes the usage-log cost
@@ -150,22 +156,37 @@ type QuotaData struct {
 	APIKeyQuotas []APIKeyQuota `json:"-"`
 }
 
-// APIKeyQuota is one provider-reported quota result for a single configured
-// API key of a channel.
+// APIKeyQuota is one provider-reported quota account. API keys retain their
+// original identity contract; OAuth entries add a non-secret observation adapter.
 //
 // It exists because a channel may carry several keys that belong to different
 // quota accounts: the channel status has to OR them for routing, and each
 // individual disable has to be attributable to the provider observation that
 // produced it.
 type APIKeyQuota struct {
-	Key           string    `json:"-"` // exact configured key; never persisted/exported
-	Ref           string    `json:"-"` // full SHA-256 hex digest of Key
-	Index         int       `json:"-"` // one-based position in GetAllAPIKeys()
-	Suffix        string    `json:"-"` // last four runes only if length > 4
-	Disabled      bool      `json:"-"`
-	QuotaDisabled bool      `json:"-"`
-	ErrorCode     string    `json:"-"` // "check_failed" when fetch fails; empty otherwise
-	Data          QuotaData `json:"-"` // one key's normalized result; no nested APIKeyQuotas
+	// OAuth observations carry no Key. CredentialRef addresses the existing
+	// disable ledger; Ref is the separate opaque public observation identity.
+	CredentialRef  string    `json:"-"`
+	CredentialType string    `json:"-"`
+	SubscriptionID string    `json:"-"`
+	Name           string    `json:"-"`
+	Key            string    `json:"-"` // exact configured key; never persisted/exported
+	Ref            string    `json:"-"` // SHA-256 of Key for API keys, or of the stable OAuth ref
+	Index          int       `json:"-"` // one-based position in GetAllAPIKeys()
+	Suffix         string    `json:"-"` // last four runes only if length > 4
+	Disabled       bool      `json:"-"`
+	QuotaDisabled  bool      `json:"-"`
+	ErrorCode      string    `json:"-"` // "check_failed" when fetch fails; empty otherwise
+	Data           QuotaData `json:"-"` // one key's normalized result; no nested APIKeyQuotas
+}
+
+// CredentialReference resolves an observation to its existing disable identity.
+// This value is process-local and must never be serialized or sent upstream.
+func (a APIKeyQuota) CredentialReference() string {
+	if a.CredentialRef != "" {
+		return a.CredentialRef
+	}
+	return a.Key
 }
 
 // QuotaBalance is a provider-reported account amount that is not a usage

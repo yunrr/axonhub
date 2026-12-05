@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/looplj/axonhub/internal/contexts"
-	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/llm/auth"
 )
@@ -82,7 +81,10 @@ func newMultiKeyProvider(ch *Channel) auth.APIKeyProvider {
 
 // selectableKeys returns the enabled credential references of this snapshot.
 func selectableKeys(ch *Channel) []string {
-	return ch.cachedEnabledAPIKeys
+	if ch.cachedEnabledCredentialRefs != nil {
+		return ch.cachedEnabledCredentialRefs
+	}
+	return enabledCredentialRefs(ch)
 }
 
 // positionOf returns the index of cursorKey inside all. When the key is absent
@@ -157,50 +159,29 @@ type sharedStickyKeyProvider struct {
 }
 
 func newSharedStickyKeyProvider(channel *Channel) *sharedStickyKeyProvider {
-	return &sharedStickyKeyProvider{channel: channel, state: channel.apiKeyState}
+	state := channel.apiKeyState
+	if state == nil {
+		// Standalone builds use the same policy with provider-local state.
+		state = &apiKeySelectionState{}
+	}
+	return &sharedStickyKeyProvider{channel: channel, state: state}
 }
 
 func (p *sharedStickyKeyProvider) Get(ctx context.Context) string {
-	if p.state == nil {
-		// Defensive: without shared state fall back to the upstream provider.
-		return NewTraceStickyKeyProvider(p.channel).Get(ctx)
-	}
-
-	ch := p.channel
-
-	enabled := ch.cachedEnabledAPIKeys
+	enabled := selectableKeys(p.channel)
 	if len(enabled) == 0 {
 		return ""
 	}
 
-	if len(enabled) == 1 {
-		return enabled[0]
-	}
-
 	var selectedKey string
-
 	if trace, ok := contexts.GetTrace(ctx); ok && trace != nil {
-		selectedKey = p.state.stickyKeyFor(ch, trace.TraceID)
-
-		if log.DebugEnabled(ctx) {
-			log.Debug(ctx, "Trace sticky key selected",
-				log.String("trace_id", trace.TraceID),
-				log.String("key_prefix", safeAPIKeyPrefix(selectedKey)),
-			)
-		}
+		selectedKey = p.state.stickyKeyFor(p.channel, trace.TraceID)
 	} else {
 		//nolint:gosec // not a security issue, just a random selection.
 		selectedKey = enabled[rand.IntN(len(enabled))]
-
-		if log.DebugEnabled(ctx) {
-			log.Debug(ctx, "Random key selected",
-				log.String("key_prefix", safeAPIKeyPrefix(selectedKey)),
-			)
-		}
 	}
 
 	contexts.WithChannelAPIKey(ctx, selectedKey)
-
 	return selectedKey
 }
 

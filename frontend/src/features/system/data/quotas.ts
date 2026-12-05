@@ -1,4 +1,12 @@
+// 职责: 读取并归一化供应商额度，保留账户观察、订阅明细和明确的重置目标。
+// 关联文件:
+//   frontend/src/features/system/data/quota-subscriptions.ts
+//   frontend/src/components/quota-badges.tsx
+//   frontend/src/features/channels/utils/quota-routing-status.ts
+// 注意事项:
+//   API key 的禁用归属同步保持原契约，OAuth 账户只读取公开观察身份。
 import { useMemo } from 'react';
+import { parseQuotaSubscriptions } from './quota-subscriptions';
 import { useQuery } from '@tanstack/react-query';
 import { graphqlRequest } from '@/gql/graphql';
 import type { ChannelQuotaRoutingMode } from '@/features/channels/data/schema';
@@ -560,6 +568,9 @@ export type ProviderQuotaLimit = {
   ready: boolean;
   window?: string;
   account?: string;
+  accountRef?: string;
+  accountStatus?: string;
+  availabilityGroup?: string;
   nextResetAt?: string;
   periodStart?: string;
   periodCost?: number;
@@ -643,6 +654,9 @@ function parseQuotaLimit(entry: unknown): ProviderQuotaLimit | undefined {
     ready: limit.ready === true,
     window,
     account,
+    ...(optionalString(limit.accountRef ?? limit.account_ref) ? { accountRef: optionalString(limit.accountRef ?? limit.account_ref) } : {}),
+    ...(optionalString(limit.accountStatus ?? limit.account_status) ? { accountStatus: optionalString(limit.accountStatus ?? limit.account_status) } : {}),
+    ...(optionalString(limit.availabilityGroup ?? limit.availability_group) ? { availabilityGroup: optionalString(limit.availabilityGroup ?? limit.availability_group) } : {}),
     nextResetAt,
     periodStart,
     periodCost,
@@ -817,7 +831,14 @@ function parseClaudeQuotaData(quotaData: unknown, limits: ProviderQuotaLimit[]):
 }
 
 export type ProviderQuotaChannel = {
+  /** Unique display identity; subscription rows are distinct from their channel. */
   id: string;
+  /** Actual GraphQL channel identity, independent of the display row. */
+  channelID?: string;
+  subscriptionID?: string;
+  accountRef?: string;
+  disabled?: boolean;
+  quotaDisabled?: boolean;
   name: string;
   subscriptions?: ProviderQuotaChannel[];
   // Display-sort rank set via the channels page "Order channels" dialog; the
@@ -1116,6 +1137,7 @@ function parseChannelNodeBase(node: QueryChannelNodeWithQuota): ProviderQuotaCha
 
   const base = {
     id: node.id,
+    channelID: node.id,
     name: node.name,
     orderingWeight: node.orderingWeight,
     quotaRoutingMode: node.settings?.quotaRoutingMode ?? 'INHERIT',
@@ -1303,34 +1325,17 @@ function parseChannelNodeBase(node: QueryChannelNodeWithQuota): ProviderQuotaCha
 
 function parseChannelNode(node: QueryChannelNodeWithQuota): ProviderQuotaChannel {
   const channel = parseChannelNodeBase(node);
-  const rawData = node.providerQuotaStatus.quotaData;
-  if (typeof rawData !== 'object' || rawData === null) return channel;
-
-  const rawSubscriptions = (rawData as { _subscriptions?: unknown })._subscriptions;
-  if (!Array.isArray(rawSubscriptions)) return channel;
-
-  const subscriptions = rawSubscriptions.flatMap((raw) => {
-    if (typeof raw !== 'object' || raw === null) return [];
-    const subscription = raw as Record<string, unknown>;
-    if (typeof subscription.id !== 'string' || typeof subscription.quotaData !== 'object' || subscription.quotaData === null) return [];
-
-    const status = subscription.status;
-    const parsedStatus = status === 'available' || status === 'warning' || status === 'exhausted' || status === 'unknown' ? status : 'unknown';
-    const parsed = parseChannelNodeBase({
+  const subscriptions = parseQuotaSubscriptions(node.providerQuotaStatus.quotaData, node.id, (observation) =>
+    parseChannelNodeBase({
       ...node,
-      name: typeof subscription.name === 'string' && subscription.name ? subscription.name : subscription.id,
-      providerQuotaStatus: {
-        ...node.providerQuotaStatus,
-        status: parsedStatus,
-        ready: subscription.ready === true,
-        nextResetAt: typeof subscription.nextResetAt === 'string' ? subscription.nextResetAt : null,
-        quotaData: subscription.quotaData,
-      },
-    });
-    return [parsed];
-  });
+      name: observation.name,
+      providerQuotaStatus: { ...node.providerQuotaStatus, ...observation },
+    })
+  );
 
-  return subscriptions.length > 0 ? { ...channel, subscriptions } : channel;
+  return subscriptions.length > 0
+    ? { ...channel, subscriptions, subscriptionID: subscriptions.length === 1 ? subscriptions[0].subscriptionID : undefined }
+    : channel;
 }
 
 export function useProviderQuotaStatuses() {

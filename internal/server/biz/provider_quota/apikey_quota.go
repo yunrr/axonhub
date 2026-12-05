@@ -196,6 +196,33 @@ func aggregateAPIKeyQuotaStatus(accounts []APIKeyQuota) string {
 // A single key keeps the per-window shape it always had; several keys publish
 // one binding limit each inside a shared availability group.
 func aggregateAPIKeyQuotaLimits(providerType string, accounts []APIKeyQuota, now time.Time) []QuotaLimitStatus {
+	// OAuth accounts retain provider groups and every measured window. The
+	// routing helpers fold windows within AccountRef before ORing accounts;
+	// API key providers retain their existing binding-window contract below.
+	if len(accounts) > 0 && accounts[0].CredentialType == "oauth" {
+		var limits []QuotaLimitStatus
+		for _, account := range accounts {
+			if account.Disabled {
+				continue
+			}
+			observed := account.Data.Limits
+			if len(observed) == 0 {
+				// A status-only observation has no measured time window or cost.
+				observed = []QuotaLimitStatus{{Type: QuotaLimitTypeToken, Window: "account", Status: account.Data.Status, Ready: account.Data.Ready}}
+			}
+			for _, limit := range observed {
+				limit.AccountRef = account.Ref
+				limit.AccountStatus = account.Data.Status
+				if len(accounts) > 1 {
+					limit.Account = apiKeyQuotaLabel(account)
+					limit.PeriodCost = nil
+					limit.PeriodQuota = nil
+				}
+				limits = append(limits, limit)
+			}
+		}
+		return limits
+	}
 	if len(accounts) == 1 {
 		if limits := accounts[0].Data.Limits; len(limits) > 0 {
 			clones := make([]QuotaLimitStatus, len(limits))
@@ -359,6 +386,9 @@ func aggregateAPIKeyQuotaReset(accounts []APIKeyQuota) *time.Time {
 // apiKeyQuotaLabel builds the collision-free display label of one account. It
 // never contains more than the four trailing characters of the key.
 func apiKeyQuotaLabel(account APIKeyQuota) string {
+	if account.CredentialType == "oauth" && account.Name != "" {
+		return fmt.Sprintf("#%d %s", account.Index, account.Name)
+	}
 	if account.Suffix == "" {
 		return fmt.Sprintf("#%d", account.Index)
 	}

@@ -115,6 +115,12 @@ func (c *AntigravityQuotaChecker) credentials(
 	}
 
 	credentials := ch.Credentials.OAuth
+	if len(ch.Credentials.OAuths) == 1 {
+		entry := ch.Credentials.OAuths[0]
+		credentials, projectID = entry.Credentials, entry.ProjectID
+		// A selected named entry never borrows a legacy refresh credential.
+		refreshToken = ""
+	}
 	if credentials == nil {
 		credentials = &oauth.OAuthCredentials{}
 	} else if credentials.AccessToken != "" &&

@@ -42,7 +42,12 @@ const { parseAPIKeyQuotas, parseQuotaBalances, parseQuotaLimits, applyDisabledKe
 
 const { channelSchema } = await loadChannelSchema();
 
-const channelQuerySource = read('features/channels/data/channels.ts').replace(/^import(?:.|\n)*?;\n/gm, '');
+const channelQueryText = read('features/channels/data/channels.ts');
+const channelQueryAst = ts.createSourceFile('channels.ts', channelQueryText, ts.ScriptTarget.Latest, true);
+const channelQuerySource = channelQueryAst.statements
+  .filter((node) => !ts.isImportDeclaration(node))
+  .map((node) => node.getText(channelQueryAst))
+  .join('\n');
 const channelQueryTranspiled = ts.transpileModule(channelQuerySource, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2023 },
 }).outputText;

@@ -25,7 +25,17 @@ func (c *Channel) RealtimeAPIKey(ctx context.Context) (string, error) {
 
 // RecordRealtimeCredentialSuccess advances the existing successful-request rotation cursor.
 // It affects subsequent connections; the current session keeps its original key.
-func (s *ChannelService) RecordRealtimeCredentialSuccess(channelID int, key string) {
-	s.clearAutoDisableCountsOnSuccess(&PerformanceRecord{ChannelID: channelID, APIKey: key})
-	s.onAPIKeySuccess(channelID, key)
+func (s *ChannelService) RecordRealtimeCredentialSuccess(channelID int, key string, snapshots ...*Channel) {
+	perf := &PerformanceRecord{ChannelID: channelID, APIKey: key}
+	if len(snapshots) > 0 {
+		perf.CredentialSnapshot = snapshots[0]
+	}
+	// The legacy two-argument entry remains callable, but an unidentified
+	// session cannot clear or advance the currently served credential.
+	if !s.currentCredentialFeedback(perf) {
+		return
+	}
+	if s.clearAutoDisableCountsOnSuccess(context.Background(), perf) {
+		s.onAPIKeySuccess(channelID, key, perf.CredentialSnapshot)
+	}
 }

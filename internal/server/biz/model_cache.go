@@ -40,7 +40,7 @@ type ModelCacheServiceParams struct {
 	CacheConfig xcache.Config
 }
 
-// ModelCacheService shares immutable Model entities between routing and pricing.
+// ModelCacheService shares immutable Model entities between routing, pricing and reasoning.
 type ModelCacheService struct {
 	db       *ent.Client
 	cacheMu  sync.Mutex
@@ -121,7 +121,7 @@ func (s *ModelCacheService) options(ttl time.Duration) live.IndexedOptions[strin
 		DebounceDelay: 500 * time.Millisecond,
 		KeyFunc:       func(m *ent.Model) string { return m.ModelID },
 		DeletedFunc:   func(m *ent.Model) bool { return m.DeletedAt != 0 },
-		Watcher:       s.notifier, LoadOneFunc: s.loadOne, LoadSinceFunc: s.loadSince,
+		Watcher:       s.notifier, LoadOneFunc: s.loadOne, LoadManyFunc: s.loadMany, LoadSinceFunc: s.loadSince,
 	}
 }
 
@@ -137,6 +137,12 @@ func (s *ModelCacheService) loadOne(ctx context.Context, key string) (*ent.Model
 			return nil, live.ErrKeyNotFound
 		}
 		return item, err
+	})
+}
+
+func (s *ModelCacheService) loadMany(ctx context.Context, keys []string) ([]*ent.Model, error) {
+	return authz.RunAsHost(ctx, s.db, "model-cache-batch-load", func(ctx context.Context) ([]*ent.Model, error) {
+		return s.db.Model.Query().Where(model.ModelIDIn(keys...)).All(ctx)
 	})
 }
 
@@ -206,6 +212,43 @@ func (s *ModelCacheService) invalidate(ctx context.Context, keys []string) {
 	if err := s.notifier.Notify(ctx, live.NewInvalidateKeysEvent(keys...)); err != nil {
 		log.Warn(ctx, "model cache watcher notify failed", log.Cause(err))
 	}
+}
+
+// getMany is an internal host lookup; public entry points must authorize callers.
+// Transactions and other clients never read or populate the shared index.
+func (s *ModelCacheService) getMany(ctx context.Context, client *ent.Client, ids []string) (map[string]*ent.Model, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		keys = append(keys, id)
+	}
+	if ent.TxFromContext(ctx) == nil && client == s.db {
+		return s.cache.GetMany(ctx, keys)
+	}
+	result := make(map[string]*ent.Model, len(keys))
+	if len(keys) == 0 {
+		return result, nil
+	}
+	items, err := authz.RunAsHost(ctx, client, "model-cache-batch-load", func(ctx context.Context) ([]*ent.Model, error) {
+		return client.Model.Query().Where(model.ModelIDIn(keys...)).All(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		result[item.ModelID] = item
+	}
+	return result, nil
 }
 
 // get is an internal host lookup; public entry points must authorize callers.

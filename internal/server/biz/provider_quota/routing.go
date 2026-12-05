@@ -48,6 +48,19 @@ func EvaluateQuotaRouting(
 	limitType QuotaLimitType,
 	now time.Time,
 ) (RoutingState, string) {
+	if accounts := routingAccountLimits(limits); len(accounts) > 0 {
+		best, reason := RoutingExhausted, ""
+		for _, account := range accounts {
+			state, accountReason := EvaluateQuotaRouting(account.limits, account.status, limitType, now)
+			if account.status == "unknown" && onlyUnknownLimits(account.limits) {
+				state, accountReason = RoutingUnknown, ""
+			}
+			if routingStateRank(state) > routingStateRank(best) {
+				best, reason = state, accountReason
+			}
+		}
+		return best, reason
+	}
 	if overallStatus == routingStatusExhausted {
 		return RoutingExhausted, ""
 	}
@@ -140,6 +153,55 @@ func EvaluateQuotaRouting(
 	return RoutingOpen, ""
 }
 
+// routingAccountLimits is the observation envelope used by both routing views.
+// Stripping the envelope delegates all provider window/group/balance semantics
+// to the same existing evaluators; only independent accounts are alternatives.
+type routingAccount struct {
+	status string
+	limits []QuotaLimitStatus
+}
+
+func routingAccountLimits(limits []QuotaLimitStatus) []routingAccount {
+	indexes := make(map[string]int)
+	var accounts []routingAccount
+	for _, limit := range limits {
+		if limit.AccountRef == "" {
+			continue
+		}
+		index, exists := indexes[limit.AccountRef]
+		if !exists {
+			index = len(accounts)
+			indexes[limit.AccountRef] = index
+			accounts = append(accounts, routingAccount{status: limit.AccountStatus})
+		}
+		limit.AccountRef, limit.AccountStatus = "", ""
+		accounts[index].limits = append(accounts[index].limits, limit)
+	}
+	return accounts
+}
+
+func onlyUnknownLimits(limits []QuotaLimitStatus) bool {
+	for _, limit := range limits {
+		if limit.Status != "unknown" && limit.Status != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func routingStateRank(state RoutingState) int {
+	switch state {
+	case RoutingOpen:
+		return 3
+	case RoutingStickyOnly:
+		return 2
+	case RoutingUnknown:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func routingLimitExhausted(limit QuotaLimitStatus) bool {
 	return limit.Status == routingStatusExhausted || limit.UsageRatio >= 1
 }
@@ -190,6 +252,16 @@ func EffectiveStatus(
 	overallReady bool,
 	limitType QuotaLimitType,
 ) (providerquotastatus.Status, bool) {
+	if accounts := routingAccountLimits(limits); len(accounts) > 0 {
+		best, ready := providerquotastatus.StatusExhausted, false
+		for _, account := range accounts {
+			status, accountReady := EffectiveStatus(account.limits, providerquotastatus.Status(account.status), IsReadyStatus(account.status), limitType)
+			if (accountReady && !ready) || (accountReady == ready && quotaStatusRank(string(status)) < quotaStatusRank(string(best))) {
+				best, ready = status, accountReady
+			}
+		}
+		return best, ready
+	}
 	if overallStatus == providerquotastatus.StatusExhausted {
 		return providerquotastatus.StatusExhausted, false
 	}

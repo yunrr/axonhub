@@ -111,7 +111,13 @@ func (svc *ChannelService) apiKeySelectionStateFor(ch *Channel) *apiKeySelection
 // pair, a reload could land in between and the provider would write a cursor
 // computed from a key array that is no longer served.
 func (svc *ChannelService) publishAPIKeySelectionSnapshot(ch *Channel) {
-	if ch == nil || ch.apiKeyState == nil {
+	if ch == nil {
+		return
+	}
+	svc.apiKeyErrorCountsLock.Lock()
+	defer svc.apiKeyErrorCountsLock.Unlock()
+	svc.publishCredentialFeedbackSnapshotLocked(ch)
+	if ch.apiKeyState == nil {
 		return
 	}
 
@@ -157,7 +163,9 @@ func (st *apiKeySelectionState) nextRoundRobinKey(ch *Channel, per int) string {
 	defer st.mu.Unlock()
 
 	index := st.rrCounter / uint64(per) % uint64(len(enabled))
-	st.rrCounter++
+	if st.isServing(ch) {
+		st.rrCounter++
+	}
 
 	return enabled[index]
 }
@@ -168,28 +176,30 @@ func (st *apiKeySelectionState) nextRoundRobinKey(ch *Channel, per int) string {
 // still in the enabled set: once it is disabled or removed, the trace moves to a
 // key that can actually serve.
 func (st *apiKeySelectionState) stickyKeyFor(ch *Channel, traceID string) string {
-	enabled := ch.cachedEnabledAPIKeys
+	enabled := selectableKeys(ch)
 	if len(enabled) == 0 {
 		return ""
-	}
-
-	if len(enabled) == 1 {
-		return enabled[0]
 	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if st.stickyCache == nil {
-		st.stickyCache, _ = lru.New[string, string](traceStickyLRUSize)
-	}
-
-	if cached, ok := st.stickyCache.Get(traceID); ok && slices.Contains(enabled, cached) {
-		return cached
+	if st.stickyCache != nil {
+		if cached, ok := st.stickyCache.Peek(traceID); ok && slices.Contains(enabled, cached) {
+			if st.isServing(ch) {
+				st.stickyCache.Get(traceID)
+			}
+			return cached
+		}
 	}
 
 	selected := rendezvousSelect(enabled, traceID)
-	st.stickyCache.Add(traceID, selected)
+	if st.isServing(ch) {
+		if st.stickyCache == nil {
+			st.stickyCache, _ = lru.New[string, string](traceStickyLRUSize)
+		}
+		st.stickyCache.Add(traceID, selected)
+	}
 
 	return selected
 }
@@ -222,7 +232,7 @@ func (st *apiKeySelectionState) isServing(ch *Channel) bool {
 // key has been removed from the channel, and moves forward through the full key
 // array (wrapping around) skipping disabled keys.
 func (st *apiKeySelectionState) selectFixedKey(ch *Channel) string {
-	all := ch.Credentials.GetAllCredentialRefs()
+	all := allCredentialRefs(ch)
 	if len(all) == 0 {
 		return ""
 	}
@@ -263,7 +273,7 @@ func (st *apiKeySelectionState) selectFixedKey(ch *Channel) string {
 // Only the provider built from the currently served snapshot moves the cursor;
 // see isServing.
 func (st *apiKeySelectionState) selectRoundRobinSuccessKey(ch *Channel) string {
-	all := ch.Credentials.GetAllCredentialRefs()
+	all := allCredentialRefs(ch)
 	if len(all) == 0 {
 		return ""
 	}
@@ -298,11 +308,17 @@ func (st *apiKeySelectionState) selectRoundRobinSuccessKey(ch *Channel) string {
 // request. It is a no-op for every other strategy, and for reports that do not
 // belong to the key currently in use: a late success report for a key the cursor
 // has already moved past must not be counted.
-func (svc *ChannelService) onAPIKeySuccess(channelID int, apiKey string) {
+func (svc *ChannelService) onAPIKeySuccess(channelID int, apiKey string, snapshots ...*Channel) {
 	if apiKey == "" {
 		return
 	}
 
+	// Lock order is feedback/counters, then selection state, matching publication.
+	svc.apiKeyErrorCountsLock.Lock()
+	defer svc.apiKeyErrorCountsLock.Unlock()
+	if len(snapshots) > 0 && !svc.credentialFeedbackCurrentLocked(&PerformanceRecord{ChannelID: channelID, APIKey: apiKey, CredentialSnapshot: snapshots[0]}) {
+		return
+	}
 	state := svc.apiKeySelectionState(channelID)
 	if state == nil {
 		return
@@ -312,6 +328,17 @@ func (svc *ChannelService) onAPIKeySuccess(channelID int, apiKey string) {
 	defer state.mu.Unlock()
 
 	if state.strategy != objects.APIKeyStrategyRoundRobinSuccess {
+		return
+	}
+
+	// Direct two-argument calls are retained for internal policy tests. Every
+	// production feedback path supplies its original snapshot, including nil
+	// for unknown identity; it must never be treated as the current generation.
+	if len(snapshots) > 0 && (snapshots[0] == nil || state.snapshot.Load() == nil ||
+		!state.isServing(snapshots[0]) || snapshots[0].apiKeyOverride != "") {
+		return
+	}
+	if ch := state.snapshot.Load(); ch != nil && !slices.Contains(selectableKeys(ch), apiKey) {
 		return
 	}
 
@@ -334,7 +361,7 @@ func (svc *ChannelService) onAPIKeySuccess(channelID int, apiKey string) {
 		return
 	}
 
-	all := ch.Credentials.GetAllCredentialRefs()
+	all := allCredentialRefs(ch)
 	if len(all) == 0 {
 		state.rrSuccessCount = 0
 

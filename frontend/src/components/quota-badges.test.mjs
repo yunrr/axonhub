@@ -63,11 +63,19 @@ test('Codex reset can be attempted after a transient reset-list failure', () => 
   const quotaBadges = read('components/quota-badges.tsx');
   const codexBlock = isolateCodexBlock(quotaBadges);
 
-  assert.match(
-    codexBlock,
-    /const canAttemptReset =\s*qd\._resets\?\.supported === true && \(Boolean\(qd\._resets\.error\) \|\| availableResetCount > 0\)/,
-    'a supported provider should allow a fresh reset attempt when reset-list metadata failed'
-  );
+  const helperSource = read('features/system/data/quota-subscriptions.ts');
+  const ast = ts.createSourceFile('quota-subscriptions.ts', helperSource, ts.ScriptTarget.Latest, true);
+  const functions = ast.statements.filter((node) => ts.isFunctionDeclaration(node) &&
+    ['canAttemptSubscriptionReset', 'isSubscriptionResetCreditCurrent'].includes(node.name?.text));
+  assert.equal(functions.length, 2);
+  const { outputText } = ts.transpileModule(functions.map((node) => node.getText(ast).replace(/^export /, '')).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.CommonJS },
+  });
+  const available = new Function(`${outputText}; return canAttemptSubscriptionReset;`)();
+  assert.equal(available({ quotaStatus: { quotaData: { _resets: { supported: true, error: 'temporary', resets: [] } } } }), true,
+    'a supported provider should allow a fresh reset attempt when reset-list metadata failed');
+  assert.equal(available({ quotaStatus: { quotaData: { _resets: { supported: true, resets: [] } } } }), false);
+  assert.equal(available({ quotaStatus: { quotaData: { _resets: { supported: false, error: 'temporary', resets: [] } } } }), false);
   assert.match(
     codexBlock,
     /disabled=\{isResetting \|\| !canAttemptReset\}/,

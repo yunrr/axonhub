@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { registerHooks } from 'node:module';
 import ts from 'typescript';
 import { loadChannelSchema } from '../data/load-channel-schema.mjs';
 
@@ -9,6 +10,15 @@ import { loadChannelSchema } from '../data/load-channel-schema.mjs';
 // inherited OAuth JSON through `credentials.apiKey`, while official and
 // auth.json keeps it. Each case exercises the real helper the dialog calls;
 // the exact call sites are pinned against the source below.
+const oauthURL = new URL('../data/oauth-entries.ts', import.meta.url).href;
+await loadChannelSchema();
+const oauthResolve = registerHooks({ resolve(specifier, context, next) {
+  return context.parentURL === oauthURL && specifier === './schema'
+    ? { url: new URL('../data/schema.ts', import.meta.url).href, shortCircuit: true } : next(specifier, context);
+} });
+await import(oauthURL);
+oauthResolve.deregister();
+
 const source = readFileSync(new URL('./channels-action-dialog.tsx', import.meta.url), 'utf8');
 const schemaSource = readFileSync(new URL('../data/schema.ts', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('channels-action-dialog.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -26,6 +36,7 @@ async function loadDialogHelpers() {
   assert.equal(helperNodes.length, helperNames.length, 'Codex credential-mode helpers must stay in channels-action-dialog.tsx');
 
   const helperModule = [
+    `import { normalizeOAuthEntries, withoutOAuthSubscriptions } from '${oauthURL}';`,
     `const getDefaultBaseURL = (type) => (type === 'codex' ? '${CODEX_BASE}' : 'https://api.anthropic.com/v1');`,
     ...helperNodes.map((node) => `export ${node.getText(ast).replace(/^export\s+/, '')}`),
   ].join('\n');
@@ -164,7 +175,10 @@ test('Claude Code fetch uses the selected authentication mode on the official UR
   assert.equal(isOfficialClaudeCodeChannel({ baseURL, credentials: { apiKey: OAUTH_JSON } }), true);
   assert.equal(isOfficialClaudeCodeChannel({ baseURL: 'https://api.anthropic.com', credentials: { isOAuth: true } }), true);
   assert.equal(getThirdPartyCredentialError({ ...input, authMode: 'third-party' }), undefined);
-  assert.ok(getThirdPartyCredentialError({ ...input, apiKeys: [], authMode: 'third-party' }));
+  assert.equal(getThirdPartyCredentialError({ ...input, apiKeys: [], authMode: 'third-party' }), undefined);
+  for (const key of [OAUTH_JSON, AUTH_JSON, 'sk-ant-oat-synthetic']) {
+    assert.ok(getThirdPartyCredentialError({ ...input, apiKeys: [key], authMode: 'third-party' }));
+  }
   assert.deepEqual(getThirdPartySubmitCredentials({ apiKey: OAUTH_JSON, apiKeys: ['relay-key'] }, { ...input, authMode: 'third-party' }), { apiKeys: ['relay-key'] });
 });
 

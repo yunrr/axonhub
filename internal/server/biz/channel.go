@@ -83,6 +83,10 @@ type Channel struct {
 	// cachedEnabledAPIKeys caches enabled API keys (computed once when channel is loaded)
 	cachedEnabledAPIKeys []string
 
+	// cachedCredentialRefs keeps the full ordered candidates of this snapshot.
+	// Shared selection state owns cursors only, never authentication material.
+	cachedCredentialRefs []string
+
 	// cachedEnabledCredentialRefs caches enabled credential refs, including the
 	// named OAuth credential entries of OAuth channels (computed once on load).
 	cachedEnabledCredentialRefs []string
@@ -98,6 +102,10 @@ type Channel struct {
 	// strategies that remember which key is in use (fixed, round_robin_success).
 	// Nil for every other strategy.
 	apiKeyState *apiKeySelectionState
+
+	// feedbackCredentials advances only after this snapshot's guarded refresh commits.
+	// Protected by ChannelService.apiKeyErrorCountsLock; never used for authentication.
+	feedbackCredentials *ent.Channel
 }
 
 type ChannelServiceParams struct {
@@ -208,10 +216,11 @@ type ChannelService struct {
 
 	// apiKeyErrorCounts stores consecutive auto-disable counters.
 	// channelID -> counterKey -> dummy status (always 0) -> count
-	apiKeyErrorCounts         map[int]map[string]map[int]int
-	apiKeyRuleActionsInFlight map[int]map[string]bool
-	apiKeyErrorCountsLock     sync.Mutex
-	apiKeyOpsLock             sync.Mutex
+	apiKeyErrorCounts           map[int]map[string]map[int]int
+	apiKeyRuleActionsInFlight   map[int]map[string]bool
+	apiKeyErrorCountsLock       sync.Mutex
+	credentialFeedbackSnapshots map[int]*Channel // guarded by apiKeyErrorCountsLock
+	apiKeyOpsLock               sync.Mutex
 
 	// apiKeyStates holds the per-channel key-selection state of the strategies
 	// that must remember their selection across channel snapshots (fixed,
@@ -336,6 +345,15 @@ func (svc *ChannelService) reloadEnabledChannels(ctx context.Context, current []
 }
 
 func (svc *ChannelService) onEnabledChannelsSwap(old, new []*Channel) {
+	svc.apiKeyErrorCountsLock.Lock()
+	for _, previous := range old {
+		if previous != nil && !slices.ContainsFunc(new, func(ch *Channel) bool { return ch != nil && ch.ID == previous.ID }) {
+			delete(svc.credentialFeedbackSnapshots, previous.ID)
+			delete(svc.apiKeyErrorCounts, previous.ID)
+			delete(svc.apiKeyRuleActionsInFlight, previous.ID)
+		}
+	}
+	svc.apiKeyErrorCountsLock.Unlock()
 	svc.cacheVersion.Add(1)
 
 	for _, ch := range new {
@@ -427,6 +445,11 @@ func (svc *ChannelService) GetEnabledChannel(id int) *Channel {
 }
 
 func (svc *ChannelService) SetEnabledChannelsForTest(channels []*Channel) {
+	for _, ch := range channels {
+		if ch != nil {
+			svc.publishCredentialFeedbackSnapshot(ch)
+		}
+	}
 	svc.enabledChannelsCache.Stop()
 
 	svc.enabledChannelsCache = live.NewCache(live.Options[[]*Channel]{

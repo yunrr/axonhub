@@ -14,7 +14,7 @@ import (
 	"github.com/looplj/axonhub/internal/objects"
 )
 
-func TestRequestService_SweepStaleRequests(t *testing.T) {
+func TestRequestService_RecoveryImmediate(t *testing.T) {
 	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=1")
 	defer client.Close()
 
@@ -61,7 +61,7 @@ func TestRequestService_SweepStaleRequests(t *testing.T) {
 	finishedExec := newExecution(finished.ID, requestexecution.StatusCompleted)
 
 	service := &RequestService{AbstractService: &AbstractService{db: client}}
-	require.NoError(t, service.SweepStaleRequests(ctx))
+	require.NoError(t, service.RecoverRequestsOnStartup(ctx, RequestRecoveryConfig{Mode: RequestRecoverySingleInstanceImmediate}))
 
 	swept, err := client.Request.Get(ctx, stuck.ID)
 	require.NoError(t, err)

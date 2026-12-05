@@ -145,8 +145,10 @@ func buildChannel(c *ent.Channel, httpClient *httpclient.HttpClient) *Channel {
 		cachedEnabledAPIKeys:        c.Credentials.GetEnabledAPIKeys(c.DisabledAPIKeys),
 		cachedEnabledCredentialRefs: c.Credentials.GetEnabledCredentialRefs(c.DisabledAPIKeys),
 	}
+	ch.cachedCredentialRefs = allCredentialRefs(ch)
+	ch.cachedEnabledCredentialRefs = enabledCredentialRefs(ch)
 	if c.Type == channel.TypeGeminiVertex {
-		ch.cachedEnabledAPIKeys = c.Credentials.GetEnabledCredentialRefs(c.DisabledAPIKeys)
+		ch.cachedEnabledAPIKeys = ch.cachedEnabledCredentialRefs
 	}
 
 	// Precompute other caches
@@ -178,40 +180,18 @@ func buildChannel(c *ent.Channel, httpClient *httpclient.HttpClient) *Channel {
 // therefore treat only a completely empty credential set as keyless and fail
 // closed for everything else.
 func isKeylessChannel(ch *Channel) bool {
-	c := &ch.Credentials
-	// Any stored OAuth object disqualifies the channel, not only the ones
-	// IsOAuth accepts. IsOAuth requires a usable access token, so a partially
-	// written object left behind by an interrupted exchange (refresh token or
-	// id token only) would otherwise fall through and make the request
-	// anonymous, silently dropping the account credentials.
-	if ch.apiKeyOverride != "" || c.IsOAuth() || c.OAuth != nil || len(c.OAuths) > 0 {
+	if ch.apiKeyOverride != "" {
 		return false
 	}
 
-	if strings.TrimSpace(c.APIKey) != "" || len(c.GetAllAPIKeys()) > 0 {
-		return false
-	}
-
-	// Credentials that authenticate without an API key at all: GCP service
-	// account, Azure, and Vertex project keys. Their outbounds read these
-	// fields directly, so the channel is not keyless in the "send nothing"
-	// sense.
-	if c.GCP != nil && !isEmptyGCPCredential(c.GCP) {
-		return false
-	}
-
-	return c.Azure == nil
+	return !ch.Credentials.HasAnyCredential()
 }
 
 // isEmptyGCPCredential reports whether a GCP credential carries no data at all.
-// The channel form persists {region:"",projectID:"",jsonData:""} for ordinary
-// channels, so a non-nil but blank object must not be mistaken for a GCP
-// credential. Any non-blank field keeps the credential, so a partially filled
-// configuration still fails closed instead of silently sending no auth.
+// The membership judgment lives on ChannelCredentials so request construction
+// and model discovery cannot drift apart.
 func isEmptyGCPCredential(credential *objects.GCPCredential) bool {
-	return strings.TrimSpace(credential.Region) == "" &&
-		strings.TrimSpace(credential.ProjectID) == "" &&
-		strings.TrimSpace(credential.JSONData) == ""
+	return objects.IsEmptyGCPCredential(credential)
 }
 
 // getAPIKeyProvider returns an APIKeyProvider based on the channel.
@@ -225,6 +205,10 @@ func isEmptyGCPCredential(credential *objects.GCPCredential) bool {
 // through getOAuthTokenProvider instead, which tolerates a channel that
 // configures no credential at all.
 func getAPIKeyProvider(ch *Channel) (auth.APIKeyProvider, error) {
+	// OAuth refs are internal identities and must never become API-key auth.
+	if ch.Credentials.IsOAuth() || ch.Type == channel.TypeAntigravity {
+		return nil, fmt.Errorf("api key authentication is not available for channel %s", ch.Name)
+	}
 	if ch.apiKeyOverride != "" {
 		return NewChannelAPIKeyContextProvider(auth.NewStaticKeyProvider(ch.apiKeyOverride)), nil
 	}
@@ -1750,7 +1734,7 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 		source, err := newRotatingOAuthTokenProvider(ch, antigravityCredentialEntries(c), c.Name,
 			func(entry *objects.NamedOAuthCredentials) (oauth.TokenGetter, AutoRefresher, error) {
 				if entry.Credentials == nil || entry.Credentials.RefreshToken == "" {
-					return nil, nil, fmt.Errorf("antigravity credential %q has no refresh token", entry.ID)
+					return nil, nil, errors.New("antigravity credential has no refresh token")
 				}
 
 				// Preserve persisted tokens across channel reloads for every entry,
@@ -1939,147 +1923,6 @@ func extractProjectIDFromAntigravityCreds(apiKey string) (string, error) {
 		return parts[1], nil
 	}
 	return "", errors.New("api key does not contain project ID (expected format: \"<refreshToken>|<projectID>\")")
-}
-
-func (svc *ChannelService) refreshOAuthToken(ctx context.Context, ch *ent.Channel, refreshed *oauth.OAuthCredentials) error {
-	return svc.refreshOAuthTokenWithClient(ctx, svc.entFromContext(ctx), ch, refreshed)
-}
-
-func (svc *ChannelService) refreshOAuthTokenWithClient(ctx context.Context, db *ent.Client, ch *ent.Channel, refreshed *oauth.OAuthCredentials) error {
-	if refreshed == nil {
-		return nil
-	}
-
-	updated := ch.Credentials
-
-	if ch.Type == channel.TypeAntigravity {
-		projectID, err := extractProjectIDFromAntigravityCreds(ch.Credentials.APIKey)
-		if err != nil {
-			log.Warn(ctx, "failed to extract project ID from antigravity credentials",
-				log.Cause(err),
-				log.String("channel", ch.Name))
-			return fmt.Errorf("failed to extract project ID from antigravity credentials: %w", err)
-		}
-		updated.APIKey = fmt.Sprintf("%s|%s", refreshed.RefreshToken, projectID)
-	} else {
-		credJSON, err := refreshed.ToJSON()
-		if err != nil {
-			return fmt.Errorf("failed to serialize refreshed credentials: %w", err)
-		}
-		// NOTE：必须是使用 APIKey 字段，不能使用 API Keys 字段
-		updated.APIKey = credJSON
-	}
-
-	updated.OAuth = refreshed
-
-	for {
-		saved, err := db.Channel.UpdateOneID(ch.ID).Where(channel.UpdatedAt(ch.UpdatedAt)).SetCredentials(updated).Save(ctx)
-		if ent.IsNotFound(err) {
-			current, reloadErr := db.Channel.Get(ctx, ch.ID)
-			if reloadErr != nil {
-				return fmt.Errorf("failed to reconcile channel credentials after concurrent update: %w", reloadErr)
-			}
-			unchanged := current.Type == ch.Type && channelCredentialsEqual(current.Credentials, ch.Credentials)
-			ch.Credentials = current.Credentials
-			ch.UpdatedAt = current.UpdatedAt
-			if unchanged {
-				// A metadata-only update must not discard a rotated refresh token.
-				continue
-			}
-
-			var winner *oauth.OAuthCredentials
-			if current.Type == ch.Type && current.Credentials.IsOAuth() {
-				winner, reloadErr = current.Credentials.ResolveOAuthCredentials()
-				if reloadErr != nil {
-					return &oauth.CredentialConflictError{}
-				}
-			}
-			return &oauth.CredentialConflictError{Credentials: winner}
-		}
-		if err != nil {
-			return err
-		}
-
-		ch.Credentials = saved.Credentials
-		ch.UpdatedAt = saved.UpdatedAt
-
-		return nil
-	}
-}
-
-func channelCredentialsEqual(a, b objects.ChannelCredentials) bool {
-	return a.APIKey == b.APIKey &&
-		oauthCredentialsEqual(a.OAuth, b.OAuth) &&
-		slices.Equal(a.APIKeys, b.APIKeys) &&
-		a.ManagementAPIKey == b.ManagementAPIKey &&
-		azureCredentialsEqual(a.Azure, b.Azure) &&
-		gcpCredentialsEqual(a.GCP, b.GCP)
-}
-
-func oauthCredentialsEqual(a, b *objects.OAuthCredentials) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-
-	return a.ClientID == b.ClientID &&
-		a.AccessToken == b.AccessToken &&
-		a.RefreshToken == b.RefreshToken &&
-		a.IDToken == b.IDToken &&
-		a.ExpiresAt.Equal(b.ExpiresAt) &&
-		a.TokenType == b.TokenType &&
-		slices.Equal(a.Scopes, b.Scopes)
-}
-
-func azureCredentialsEqual(a, b *objects.AzureCredential) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-
-	return a.APIVersion == b.APIVersion
-}
-
-func gcpCredentialsEqual(a, b *objects.GCPCredential) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-
-	return a.Region == b.Region && a.ProjectID == b.ProjectID && a.JSONData == b.JSONData
-}
-
-// refreshOAuthCredentialEntry persists a refreshed token back into the named
-// OAuth credential entry identified by ref. Channels still on the legacy
-// single-credential layout (OAuth field / APIKey JSON) delegate to
-// refreshOAuthToken so their on-disk format is preserved.
-func (svc *ChannelService) refreshOAuthCredentialEntry(ctx context.Context, ch *ent.Channel, ref string, refreshed *oauth.OAuthCredentials) error {
-	if refreshed == nil {
-		return nil
-	}
-
-	if len(ch.Credentials.OAuths) == 0 {
-		return svc.refreshOAuthToken(ctx, ch, refreshed)
-	}
-
-	updated := ch.Credentials
-	found := false
-
-	for i := range updated.OAuths {
-		if updated.OAuths[i].ID != ref {
-			continue
-		}
-
-		updated.OAuths[i].Credentials = refreshed
-		found = true
-
-		break
-	}
-
-	if !found {
-		return fmt.Errorf("oauth credential %q not found on channel %s", ref, ch.Name)
-	}
-
-	_, err := svc.entFromContext(ctx).Channel.UpdateOneID(ch.ID).SetCredentials(updated).Save(ctx)
-
-	return err
 }
 
 // GetModelEntries returns all models this channel can handle, RequestModel -> Entry

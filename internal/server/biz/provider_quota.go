@@ -622,6 +622,12 @@ func (svc *ProviderQuotaService) loadQuotaCache(ctx context.Context) {
 	}
 
 	for _, r := range records {
+		if quotaRoutingDataUntrusted(r.QuotaData) {
+			// Old snapshots contain one display account's limits and no disable
+			// ownership. Keep them readable in the UI, but wait for a fresh poll
+			// before applying their capacity to routing.
+			continue
+		}
 		svc.quotaCache.Store(r.ChannelID, &QuotaChannelStatus{
 			ProviderType:    r.ProviderType.String(),
 			Status:          r.Status,
@@ -872,19 +878,23 @@ func (svc *ProviderQuotaService) ResetChannelQuotaNow(ctx context.Context, chann
 	return nil
 }
 
-// narrowChannelToSubscription scopes a channel down to a single imported
-// subscription when the caller passes a subscription ID. A single-subscription
-// channel is returned as-is; a multi-subscription channel without an explicit
-// ID is rejected so resets never hit an arbitrary account.
+// narrowChannelToSubscription resolves the selected OAuth entry even when it is
+// the only named subscription. An explicit unknown ID is always rejected; more
+// than one entry requires an ID so resets never hit an arbitrary account.
 func narrowChannelToSubscription(ch *ent.Channel, subscriptionID []string) (*ent.Channel, error) {
-	entries := ch.Credentials.GetAllOAuthCredentials()
-	if len(entries) <= 1 {
-		return ch, nil
-	}
-
+	entries := quotaOAuthEntries(ch)
 	id := ""
 	if len(subscriptionID) > 0 {
 		id = strings.TrimSpace(subscriptionID[0])
+	}
+	if len(entries) == 0 {
+		if id != "" {
+			return nil, fmt.Errorf("subscription %q not found on channel", id)
+		}
+		return ch, nil
+	}
+	if len(entries) == 1 && id == "" {
+		return channelWithOAuthEntry(ch, entries[0]), nil
 	}
 	if id == "" {
 		return nil, fmt.Errorf("reset requires selecting a single subscription (channel has %d)", len(entries))
@@ -1091,7 +1101,7 @@ func (svc *ProviderQuotaService) applyQuotaKeyReconciliation(
 	}
 
 	accounts := refreshAPIKeyQuotaOwnership(reconciled, quotaData.APIKeyQuotas)
-	memberQuotaData := provider_quota.AggregateAPIKeyQuotas(providerType, accounts, now)
+	memberQuotaData := svc.withOAuthSubscriptionData(provider_quota.AggregateAPIKeyQuotas(providerType, accounts, now))
 	memberQuotaData.Resets = quotaData.Resets
 
 	return memberQuotaData, true
@@ -1187,7 +1197,7 @@ func (svc *ProviderQuotaService) checkChannelQuota(ctx context.Context, group qu
 		// saveQuotaStatus may write _previous_status into RawData, which is a
 		// shared map across the account group; clone it so each member's
 		// persisted row carries only its own carried status.
-		memberQuotaData.RawData = lo.Assign(map[string]any{}, quotaData.RawData)
+		memberQuotaData.RawData = lo.Assign(map[string]any{}, memberQuotaData.RawData)
 		svc.fillPeriodQuotas(ctx, member.ID, &memberQuotaData, now)
 		svc.saveQuotaStatus(ctx, member, providerType, group.accountKey, memberQuotaData, now, group.suppressWebhooks)
 
@@ -1206,16 +1216,9 @@ func (svc *ProviderQuotaService) checkQuotaData(
 	checker provider_quota.QuotaChecker,
 	now time.Time,
 ) (provider_quota.QuotaData, error) {
-	entries := ch.Credentials.GetAllOAuthCredentials()
+	entries := quotaOAuthEntries(ch)
 	if len(entries) == 0 {
 		data, err := checker.CheckQuota(ctx, ch)
-		if err == nil {
-			svc.fillPeriodQuotas(ctx, ch.ID, &data, now)
-		}
-		return data, err
-	}
-	if len(entries) == 1 {
-		data, err := checker.CheckQuota(ctx, channelWithOAuthEntry(ch, entries[0]))
 		if err == nil {
 			svc.fillPeriodQuotas(ctx, ch.ID, &data, now)
 		}
@@ -1231,7 +1234,22 @@ func (svc *ProviderQuotaService) checkQuotaData(
 	for i, entry := range entries {
 		entry, index := entry, i
 		eg.Go(func() error {
-			data, err := checker.CheckQuota(ctx, channelWithOAuthEntry(ch, entry))
+			entryChannel := channelWithOAuthEntry(ch, entry)
+			data, err := checker.CheckQuota(ctx, entryChannel)
+			if err == nil {
+				data = provider_quota.NormalizeQuotaData(data)
+				if len(entries) == 1 {
+					svc.fillPeriodQuotas(ctx, ch.ID, &data, now)
+				}
+				if resetter, ok := checker.(provider_quota.Resetter); ok && data.Resets == nil {
+					resets, resetErr := resetter.ListResets(ctx, entryChannel)
+					resets.Supported = true
+					if resetErr != nil {
+						resets.Error = "reset status unavailable"
+					}
+					data.Resets = &resets
+				}
+			}
 			checks[index] = quotaSubscriptionCheck{Entry: entry, Data: data, Err: err}
 			return nil
 		})
@@ -1240,7 +1258,7 @@ func (svc *ProviderQuotaService) checkQuotaData(
 		return provider_quota.QuotaData{}, err
 	}
 
-	data := svc.aggregateOAuthQuotaData(providerType, checks)
+	data := svc.aggregateOAuthQuotaData(ch, providerType, checks, now)
 
 	// 全部条目失败时返回错误，让调用方走 saveQuotaError 的错误退避账本，
 	// 与单账号渠道的重试节奏保持一致；部分失败时顶层状态已代表可用账号。
@@ -1252,6 +1270,9 @@ func (svc *ProviderQuotaService) checkQuotaData(
 		}
 	}
 	if allFailed {
+		if len(entries) == 1 {
+			return data, checks[0].Err
+		}
 		return data, fmt.Errorf("all %d subscription quota checks failed", len(entries))
 	}
 
@@ -1264,128 +1285,13 @@ func channelWithOAuthEntry(ch *ent.Channel, entry objects.NamedOAuthCredentials)
 	credentials.APIKey = ""
 	credentials.OAuth = entry.Credentials
 	credentials.OAuths = nil
+	if ch.Type == channel.TypeAntigravity {
+		// The checker consumes the same selected token/project pair; the legacy
+		// composite APIKey is intentionally not used as a project transport.
+		credentials.OAuths = []objects.NamedOAuthCredentials{entry}
+	}
 	entryChannel.Credentials = credentials
 	return &entryChannel
-}
-
-func (svc *ProviderQuotaService) aggregateOAuthQuotaData(
-	providerType string,
-	checks []quotaSubscriptionCheck,
-) provider_quota.QuotaData {
-	var representative *provider_quota.QuotaData
-	representativeRank := -1
-	representativeUsage := 0.0
-	availableCount := 0
-	warningCount := 0
-	exhaustedCount := 0
-	unknownCount := 0
-
-	for i := range checks {
-		check := &checks[i]
-		if check.Err != nil {
-			unknownCount++
-			continue
-		}
-
-		switch check.Data.Status {
-		case "available":
-			availableCount++
-		case "warning":
-			warningCount++
-		case "exhausted":
-			exhaustedCount++
-		default:
-			unknownCount++
-		}
-
-		usage := quotaDataUsage(check.Data)
-		rank := quotaStatusRank(providerquotastatus.Status(check.Data.Status))
-		// 代表条目与顶层状态同源：取状态最优的账号（并列时取用量更高的那个，
-		// 即最接近限额的可用账号）。这样折叠行的窗口数据与渠道级状态一致，
-		// 受限账号的明细始终在 _subscriptions 列表里可见。
-		if representative == nil || rank < representativeRank || (rank == representativeRank && usage > representativeUsage) {
-			data := check.Data
-			representative = &data
-			representativeRank = rank
-			representativeUsage = usage
-		}
-	}
-
-	status := "unknown"
-	ready := false
-	switch {
-	case availableCount > 0:
-		status, ready = "available", true
-	case warningCount > 0:
-		status, ready = "warning", true
-	case exhaustedCount > 0 && unknownCount == 0:
-		status = "exhausted"
-	}
-
-	rawData := map[string]any{
-		"_subscriptions": svc.subscriptionQuotaData(checks),
-	}
-	if representative != nil {
-		data := svc.mergeLimitsIntoQuotaData(*representative)
-		data["_subscriptions"] = rawData["_subscriptions"]
-		data["subscription_count"] = len(checks)
-		data["available_subscription_count"] = availableCount
-		rawData = data
-	} else {
-		rawData["error"] = "all OAuth subscriptions quota checks failed"
-	}
-
-	result := provider_quota.QuotaData{
-		Status:       status,
-		ProviderType: providerType,
-		RawData:      rawData,
-		Ready:        ready,
-	}
-	if representative != nil {
-		// The channel-level status already aggregates all subscriptions. Do not
-		// expose one subscription's limits to the routing cache, otherwise an
-		// exhausted representative could override an available subscription in
-		// QuotaChannelStatus.EffectiveStatus. The representative limits remain
-		// in RawData for the collapsed UI row and are expanded per subscription.
-		result.NextResetAt = representative.NextResetAt
-	}
-	return result
-}
-
-func quotaDataUsage(data provider_quota.QuotaData) float64 {
-	usage := 0.0
-	for _, limit := range data.Limits {
-		usage = max(usage, limit.UsageRatio)
-	}
-	if len(data.Limits) == 0 && data.Status == "exhausted" {
-		return 1
-	}
-	return usage
-}
-
-func (svc *ProviderQuotaService) subscriptionQuotaData(checks []quotaSubscriptionCheck) []map[string]any {
-	result := make([]map[string]any, 0, len(checks))
-	for _, check := range checks {
-		entryData := map[string]any{
-			"id":     check.Entry.ID,
-			"name":   check.Entry.Name,
-			"status": "unknown",
-			"ready":  false,
-		}
-		if check.Err != nil {
-			entryData["error"] = check.Err.Error()
-			entryData["quotaData"] = map[string]any{"error": check.Err.Error()}
-		} else {
-			entryData["status"] = check.Data.Status
-			entryData["ready"] = check.Data.Ready
-			entryData["quotaData"] = svc.mergeLimitsIntoQuotaData(check.Data)
-			if check.Data.NextResetAt != nil {
-				entryData["nextResetAt"] = check.Data.NextResetAt.Format(time.RFC3339)
-			}
-		}
-		result = append(result, entryData)
-	}
-	return result
 }
 
 // suppressWebhooks persists the fresh status while dropping a duplicate
@@ -1775,17 +1681,18 @@ func (svc *ProviderQuotaService) saveQuotaError(
 			"error_code":  errorCode,
 			"error_count": failures,
 		})
+		if quotaRoutingDataUntrusted(existingData) {
+			// Capture provenance before identity cleanup removes account rows.
+			// Persist it so a restart or another failed poll cannot trust old capacity.
+			merged["_quota_accounts_untrusted"] = true
+		}
 		delete(merged, "error")
 		if accounts != nil {
 			// Replace the account detail rows with the fresh failure rows; the
 			// channel status, its limits and the carried _previous_status stay
 			// exactly as they were. An empty set drops the rows of a channel
 			// identity that no longer exists.
-			if rows := encodeAPIKeyQuotas(accounts); len(rows) > 0 {
-				merged["_api_key_quotas"] = rows
-			} else {
-				delete(merged, "_api_key_quotas")
-			}
+			svc.mergeQuotaAccountRows(merged, accounts)
 		}
 
 		err := svc.db.ProviderQuotaStatus.UpdateOne(existing).
@@ -1800,6 +1707,13 @@ func (svc *ProviderQuotaService) saveQuotaError(
 			return
 		}
 
+		if quotaRoutingDataUntrusted(merged) {
+			// Failed observations cannot certify legacy capacity that loadQuotaCache
+			// rejects. Keep its display/error ledger, but leave routing unobserved.
+			svc.quotaCache.Delete(ch.ID)
+			return
+		}
+
 		existingLimits := extractQuotaCacheLimits(existing.QuotaData)
 		svc.updateQuotaCache(ch.ID, providerType, existing.Status, existing.Ready, lastKnownQuotaStatusFromEntry(existing.Status, merged), existingLimits)
 
@@ -1810,11 +1724,8 @@ func (svc *ProviderQuotaService) saveQuotaError(
 		"error_code":  errorCode,
 		"error_count": failures,
 	}
-	if rows := encodeAPIKeyQuotas(accounts); len(rows) > 0 {
-		// A first-ever failure keeps the account rows, so the UI can show which
-		// keys it could not read.
-		errorData["_api_key_quotas"] = rows
-	}
+	// A first-ever failure keeps sanitized account details for display.
+	svc.mergeQuotaAccountRows(errorData, accounts)
 
 	err := svc.db.ProviderQuotaStatus.Create().
 		SetChannelID(ch.ID).
@@ -1892,8 +1803,8 @@ func hasCredentialsForProvider(ch *ent.Channel) bool {
 		}
 	}
 
-	if ch.Type == channel.TypeCodex || ch.Type == channel.TypeClaudecode || ch.Type == channel.TypeXaiSubscription || ch.Type == channel.TypeGithubCopilot {
-		return len(ch.Credentials.GetAllOAuthCredentials()) > 0 ||
+	if ch.Type == channel.TypeCodex || ch.Type == channel.TypeClaudecode || ch.Type == channel.TypeXaiSubscription || ch.Type == channel.TypeGithubCopilot || ch.Type == channel.TypeAntigravity {
+		return len(quotaOAuthEntries(ch)) > 0 ||
 			(ch.Type == channel.TypeGithubCopilot && strings.TrimSpace(ch.Credentials.APIKey) != "")
 	}
 
@@ -1972,6 +1883,10 @@ func encodeQuotaLimits(limits []provider_quota.QuotaLimitStatus) []map[string]an
 		if l.Account != "" {
 			m["account"] = l.Account
 		}
+		if l.AccountRef != "" {
+			m["accountRef"] = l.AccountRef
+			m["accountStatus"] = l.AccountStatus
+		}
 		if l.AvailabilityGroup != "" {
 			m["availabilityGroup"] = l.AvailabilityGroup
 		}
@@ -2028,6 +1943,9 @@ func encodeAPIKeyQuotas(accounts []provider_quota.APIKeyQuota) []map[string]any 
 
 	rows := make([]map[string]any, 0, len(accounts))
 	for _, account := range accounts {
+		if account.CredentialType == "oauth" {
+			continue
+		}
 		nested := lo.Assign(map[string]any{}, account.Data.RawData)
 		if limits := encodeQuotaLimits(account.Data.Limits); len(limits) > 0 {
 			nested["_limits"] = limits
@@ -2118,6 +2036,8 @@ func extractLimitsFromQuotaData(data map[string]any) []provider_quota.QuotaLimit
 		if g, ok := m["availabilityGroup"].(string); ok {
 			ls.AvailabilityGroup = g
 		}
+		ls.AccountRef, _ = m["accountRef"].(string)
+		ls.AccountStatus, _ = m["accountStatus"].(string)
 
 		if ts, ok := m["periodStart"].(string); ok {
 			if t, err := time.Parse(time.RFC3339, ts); err == nil {
@@ -2140,10 +2060,10 @@ func extractLimitsFromQuotaData(data map[string]any) []provider_quota.QuotaLimit
 }
 
 func extractQuotaCacheLimits(data map[string]any) []provider_quota.QuotaLimitStatus {
-	// Multi-subscription quota data contains representative limits for the
-	// collapsed UI row. They must not enter the routing cache as channel limits:
-	// the channel status already reflects whether any subscription is usable.
-	if _, ok := data["_subscriptions"]; ok {
+	// Only the versioned account envelope carries real channel routing limits.
+	// Older subscription snapshots contain a representative display account and
+	// remain readable without applying its windows as the entire channel capacity.
+	if quotaRoutingDataUntrusted(data) {
 		return nil
 	}
 

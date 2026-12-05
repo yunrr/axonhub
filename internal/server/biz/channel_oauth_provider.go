@@ -3,15 +3,12 @@ package biz
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"strings"
-
-	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
-	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
+	"github.com/looplj/axonhub/llm/auth"
 	"github.com/looplj/axonhub/llm/oauth"
 	"github.com/looplj/axonhub/llm/transformer/openai/copilot"
 )
@@ -32,15 +29,15 @@ type oauthCredentialEntry struct {
 type EntryTokenProviderBuilder func(entry *objects.NamedOAuthCredentials) (getter oauth.TokenGetter, refresher AutoRefresher, err error)
 
 // RotatingOAuthTokenProvider selects one of the channel's OAuth credential
-// entries per request, following the same trace-sticky policy as the API key
-// rotation. The selected entry ref is stored in the request context so that
+// entries per request using the existing API key policy and shared state.
+// The selected entry ref is stored in the request context so that
 // performance recording, auto-disable and scheduled recovery attribute failures
 // to the exact credential that served the request.
 type RotatingOAuthTokenProvider struct {
-	channel *Channel
-	entries []*oauthCredentialEntry
-	byRef   map[string]*oauthCredentialEntry
-	cache   *lru.Cache[string, string]
+	channel  *Channel
+	entries  []*oauthCredentialEntry
+	byRef    map[string]*oauthCredentialEntry
+	selector auth.APIKeyProvider
 }
 
 // newRotatingOAuthTokenProvider builds one token provider per OAuth credential
@@ -56,33 +53,44 @@ func newRotatingOAuthTokenProvider(
 		return nil, fmt.Errorf("channel %s has no oauth credentials", channelName)
 	}
 
-	// The single-entry test flow pins the channel to one credential by ref.
+	selector := newMultiKeyProvider(ch)
+	// Only the explicit credential-test path may bypass disable records.
 	if ch.apiKeyOverride != "" {
+		found := false
 		for i := range entries {
 			if entries[i].ID == ch.apiKeyOverride {
 				entries = []objects.NamedOAuthCredentials{entries[i]}
+				found = true
 				break
 			}
 		}
+		if !found {
+			return nil, fmt.Errorf("specified oauth credential is not configured for channel %s", channelName)
+		}
+		selector = auth.NewStaticKeyProvider(ch.apiKeyOverride)
+	} else if len(selectableKeys(ch)) == 0 {
+		return nil, fmt.Errorf("no enabled oauth credential configured for channel %s", channelName)
 	}
 
-	cache, _ := lru.New[string, string](traceStickyLRUSize)
-
 	provider := &RotatingOAuthTokenProvider{
-		channel: ch,
-		byRef:   make(map[string]*oauthCredentialEntry, len(entries)),
-		cache:   cache,
+		channel:  ch,
+		byRef:    make(map[string]*oauthCredentialEntry, len(entries)),
+		selector: selector,
 	}
 
 	for i := range entries {
 		entry := entries[i]
+		if entry.ID == "" || provider.byRef[entry.ID] != nil {
+			return nil, fmt.Errorf("invalid oauth credential identity for channel %s", channelName)
+		}
+		entry.Credentials = copyOAuthRefreshCredentials(entry.Credentials)
 		if entry.Credentials == nil {
-			return nil, fmt.Errorf("oauth credential %q of channel %s has no credentials", entry.ID, channelName)
+			return nil, fmt.Errorf("oauth credential of channel %s has no credentials", channelName)
 		}
 
 		getter, refresher, err := build(&entry)
 		if err != nil {
-			return nil, fmt.Errorf("failed to build token provider for oauth credential %q of channel %s: %w", entry.ID, channelName, err)
+			return nil, fmt.Errorf("failed to build oauth token provider for channel %s: %w", channelName, err)
 		}
 
 		e := &oauthCredentialEntry{
@@ -109,78 +117,17 @@ func (p *RotatingOAuthTokenProvider) projectIDFor(ref string) string {
 	return ""
 }
 
-// selectRef picks the credential ref for this request. Disabled entries are
-// skipped; selection is trace-sticky via rendezvous hashing, matching the
-// APIKeys rotation semantics.
-func (p *RotatingOAuthTokenProvider) selectRef(ctx context.Context) string {
-	enabled := p.enabledRefs()
-	if len(enabled) == 0 {
-		// Every entry is disabled yet the channel is still enabled; fall back to
-		// all built entries rather than failing outright.
-		for _, entry := range p.entries {
-			enabled = append(enabled, entry.ref)
-		}
-	}
-
-	if len(enabled) == 1 {
-		return enabled[0]
-	}
-
-	if trace, ok := contexts.GetTrace(ctx); ok && trace != nil {
-		if cached, ok := p.cache.Get(trace.TraceID); ok {
-			return cached
-		}
-
-		selected := rendezvousSelect(enabled, trace.TraceID)
-		p.cache.Add(trace.TraceID, selected)
-
-		return selected
-	}
-
-	//nolint:gosec // not a security issue, just a random selection.
-	return enabled[rand.IntN(len(enabled))]
-}
-
-func (p *RotatingOAuthTokenProvider) enabledRefs() []string {
-	if p.channel == nil {
-		return nil
-	}
-
-	all := p.channel.cachedEnabledCredentialRefs
-	if all == nil {
-		all = p.channel.Credentials.GetEnabledCredentialRefs(p.channel.DisabledAPIKeys)
-	}
-
-	enabled := make([]string, 0, len(all))
-	for _, ref := range all {
-		if _, ok := p.byRef[ref]; ok {
-			enabled = append(enabled, ref)
-		}
-	}
-
-	return enabled
-}
-
 // selectEntry picks the credential entry for this request and records its ref
 // in the request context, so failure bookkeeping can attribute the request to
 // the exact credential.
 func (p *RotatingOAuthTokenProvider) selectEntry(ctx context.Context) (*oauthCredentialEntry, error) {
-	ref := p.selectRef(ctx)
-
+	ref := p.selector.Get(ctx)
 	entry := p.byRef[ref]
 	if entry == nil {
-		return nil, fmt.Errorf("oauth credential %q is not available on channel %s", ref, p.channel.Name)
+		return nil, fmt.Errorf("no enabled oauth credential available for channel %s", p.channel.Name)
 	}
 
 	contexts.WithChannelAPIKey(ctx, ref)
-
-	if log.DebugEnabled(ctx) {
-		log.Debug(ctx, "OAuth credential selected",
-			log.String("channel", p.channel.Name),
-			log.String("credential_ref", ref),
-			log.String("credential_name", entry.name),
-		)
-	}
 
 	return entry, nil
 }

@@ -125,7 +125,7 @@ func TestRequestService_ClearStaleProcessingOnStartup(t *testing.T) {
 		recentExecIDs = append(recentExecIDs, exec.ID)
 	}
 
-	err = svc.ClearStaleProcessingOnStartup(ctx)
+	err = svc.RecoverRequestsOnStartup(ctx, RequestRecoveryConfig{})
 	require.NoError(t, err)
 
 	for _, id := range staleRequestIDs {
@@ -157,7 +157,7 @@ func TestRequestService_ClearStaleProcessingOnStartup_NoStaleRecords(t *testing.
 	svc, client, ctx := setupTestRequestService(t)
 	defer client.Close()
 
-	err := svc.ClearStaleProcessingOnStartup(ctx)
+	err := svc.RecoverRequestsOnStartup(ctx, RequestRecoveryConfig{})
 	require.NoError(t, err)
 }
 
@@ -205,7 +205,7 @@ func TestRequestService_ClearStaleProcessingOnStartup_PartialFailure(t *testing.
 	require.NoError(t, err)
 
 	// Cleanup should succeed for both
-	err = svc.ClearStaleProcessingOnStartup(ctx)
+	err = svc.RecoverRequestsOnStartup(ctx, RequestRecoveryConfig{})
 	require.NoError(t, err)
 
 	// Verify execution was canceled

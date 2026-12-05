@@ -511,7 +511,9 @@ func (cm *channelMetrics) getOrCreateTimeSlot(ts int64, endTime time.Time, windo
 	return slot
 }
 
-// RecordPerformance records performance metrics to the in-memory cache.
+// RecordPerformance records metrics for all valid outcomes. Credential lifecycle
+// updates require the original, still-serving snapshot; legacy records without
+// identity are metrics-only and cannot be mistaken for current requests.
 func (svc *ChannelService) RecordPerformance(ctx context.Context, perf *PerformanceRecord) {
 	if perf == nil || !perf.IsValid() {
 		return
@@ -523,14 +525,14 @@ func (svc *ChannelService) RecordPerformance(ctx context.Context, perf *Performa
 		}
 	}()
 
-	if perf.Success {
-		svc.clearAutoDisableCountsOnSuccess(perf)
-
-		// Let the round_robin_success strategy count this success and move
-		// its cursor once the key has served its share of successful requests.
-		svc.onAPIKeySuccess(perf.ChannelID, perf.APIKey)
-	} else if !perf.Canceled {
-		svc.evaluateAutoDisableForFailure(ctx, perf)
+	if svc.currentCredentialFeedback(perf) {
+		if perf.Success {
+			if svc.clearAutoDisableCountsOnSuccess(ctx, perf) {
+				svc.onAPIKeySuccess(perf.ChannelID, perf.APIKey, perf.CredentialSnapshot)
+			}
+		} else if !perf.Canceled {
+			svc.evaluateAutoDisableForFailure(ctx, perf)
+		}
 	}
 
 	svc.recordPerformanceMetrics(ctx, perf)
@@ -566,13 +568,8 @@ func (svc *ChannelService) recordPerformanceMetrics(ctx context.Context, perf *P
 		cm.recordFailure(slot, perf)
 	}
 	if log.DebugEnabled(ctx) {
-		keySuffix := ""
-		if len(perf.APIKey) >= 4 {
-			keySuffix = perf.APIKey[len(perf.APIKey)-4:]
-		}
 		log.Debug(ctx, "recorded performance metrics",
 			log.Int("channel_id", perf.ChannelID),
-			log.String("key_suffix", keySuffix),
 			log.Bool("success", perf.Success),
 			log.Any("error_code", perf.ResponseStatusCode),
 		)
@@ -682,8 +679,11 @@ func deriveErrorMessage(errorCode int) string {
 
 // PerformanceRecord contains performance metrics collected during request processing.
 type PerformanceRecord struct {
+	// CredentialSnapshot is process-local attempt identity, never persisted or serialized.
+	// Missing identity contributes metrics but cannot update credential lifecycle state.
+	CredentialSnapshot *Channel `json:"-"`
 	ChannelID          int
-	APIKey             string // API key used for the request (sensitive, do not log full value)
+	APIKey             string // Internal credential ref; API keys are sensitive.
 	StartTime          time.Time
 	FirstTokenTime     *time.Time
 	ReasoningStartTime *time.Time

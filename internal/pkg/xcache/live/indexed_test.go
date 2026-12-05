@@ -2,7 +2,9 @@ package live
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,371 @@ type testItem struct {
 	Value     string
 	UpdatedAt time.Time
 	Deleted   bool
+}
+
+func newIndexedBatchTestCache(t *testing.T, loader func(context.Context, []string) ([]*testItem, error)) *IndexedCache[string, *testItem] {
+	t.Helper()
+	cache := NewIndexedCache(IndexedOptions[string, *testItem]{
+		Name: t.Name(), TTL: time.Minute,
+		KeyFunc:      func(item *testItem) string { return item.Key },
+		DeletedFunc:  func(item *testItem) bool { return item.Deleted },
+		LoadManyFunc: loader,
+		LoadOneFunc: func(_ context.Context, key string) (*testItem, error) {
+			if key == "missing" {
+				return nil, ErrKeyNotFound
+			}
+			return &testItem{Key: key, Value: "single"}, nil
+		},
+		RefreshInterval: time.Hour,
+		LoadSinceFunc: func(context.Context, time.Time) ([]*testItem, time.Time, error) {
+			return nil, time.Time{}, nil
+		},
+	})
+	cache.Stop() // No background refresh while asserting load counts/epochs.
+	t.Cleanup(cache.Stop)
+	return cache
+}
+
+type indexedBatchReadResult struct {
+	items map[string]*testItem
+	err   error
+}
+
+func startIndexedBatchRead(t *testing.T, cache *IndexedCache[string, *testItem], keys ...string) <-chan indexedBatchReadResult {
+	t.Helper()
+	return startIndexedCacheRead(t, cache, true, keys...)
+}
+
+func startIndexedCacheRead(t *testing.T, cache *IndexedCache[string, *testItem], batch bool, keys ...string) <-chan indexedBatchReadResult {
+	t.Helper()
+	result := make(chan indexedBatchReadResult, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Errorf("batch read panicked: %v", recovered)
+				result <- indexedBatchReadResult{err: fmt.Errorf("batch read panic: %v", recovered)}
+			}
+		}()
+		if batch {
+			items, err := cache.GetMany(context.Background(), keys)
+			result <- indexedBatchReadResult{items: items, err: err}
+		} else {
+			item, err := cache.Get(context.Background(), keys[0])
+			result <- indexedBatchReadResult{items: map[string]*testItem{keys[0]: item}, err: err}
+		}
+	}()
+	return result
+}
+
+func awaitIndexedBatchRead(t *testing.T, result <-chan indexedBatchReadResult) indexedBatchReadResult {
+	t.Helper()
+	select {
+	case read := <-result:
+		return read
+	case <-time.After(2 * time.Second):
+		t.Fatal("batch read did not complete")
+		return indexedBatchReadResult{}
+	}
+}
+
+func TestIndexedCache_GetManyCachesPositiveAndNegative(t *testing.T) {
+	var loads int
+	cache := newIndexedBatchTestCache(t, func(_ context.Context, keys []string) ([]*testItem, error) {
+		loads++
+		require.ElementsMatch(t, []string{"a", "missing", "deleted"}, keys)
+		return []*testItem{{Key: "a", Value: "batch"}, {Key: "deleted", Deleted: true}, {Key: "unrequested"}}, nil
+	})
+	first, err := cache.GetMany(context.Background(), []string{"a", "missing", "a", "deleted"})
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Equal(t, "batch", first["a"].Value)
+	delete(first, "a")
+	first["caller"] = &testItem{Key: "caller"}
+	second, err := cache.GetMany(context.Background(), []string{"missing", "deleted", "a", "a"})
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.Equal(t, "batch", second["a"].Value)
+	require.Equal(t, 1, loads)
+	_, found := cache.GetCached("unrequested")
+	require.False(t, found)
+	empty, err := cache.GetMany(context.Background(), nil)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	require.Equal(t, 1, loads)
+}
+
+func TestIndexedCache_GetManySingleKeyInteroperability(t *testing.T) {
+	var singleLoads, batchLoads int
+	cache := newIndexedBatchTestCache(t, func(_ context.Context, keys []string) ([]*testItem, error) {
+		batchLoads++
+		items := make([]*testItem, 0, len(keys))
+		for _, key := range keys {
+			if key != "batch-missing" {
+				items = append(items, &testItem{Key: key, Value: "batch"})
+			}
+		}
+		return items, nil
+	})
+	cache.opts.LoadOneFunc = func(_ context.Context, key string) (*testItem, error) {
+		singleLoads++
+		if key == "single-missing" {
+			return nil, ErrKeyNotFound
+		}
+		return &testItem{Key: key, Value: "single"}, nil
+	}
+	_, err := cache.Get(context.Background(), "single-present")
+	require.NoError(t, err)
+	_, err = cache.Get(context.Background(), "single-missing")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	items, err := cache.GetMany(context.Background(), []string{"single-present", "single-missing"})
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Zero(t, batchLoads)
+	_, err = cache.GetMany(context.Background(), []string{"batch-present", "batch-missing"})
+	require.NoError(t, err)
+	item, err := cache.Get(context.Background(), "batch-present")
+	require.NoError(t, err)
+	require.Equal(t, "batch", item.Value)
+	_, err = cache.Get(context.Background(), "batch-missing")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	require.Equal(t, 2, singleLoads)
+	require.Equal(t, 1, batchLoads)
+}
+
+func TestIndexedCache_GetManyDoubleChecksWithinFlight(t *testing.T) {
+	cache := newIndexedBatchTestCache(t, func(context.Context, []string) ([]*testItem, error) {
+		t.Error("already cached values must not reach the batch loader")
+		return nil, errors.New("unexpected load")
+	})
+	// Snapshot the misses, then fill them via another reader before the flight
+	// callback begins. Exercise the exact callback used by GetMany's sf.Do.
+	_, cold, _ := cache.cachedMany([]string{"a", "missing"})
+	require.Len(t, cold, 2)
+	_, err := cache.Get(context.Background(), "a")
+	require.NoError(t, err)
+	_, err = cache.Get(context.Background(), "missing")
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	items, err := cache.loadMany(context.Background(), cold)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.Equal(t, "single", items["a"].Value)
+}
+
+func TestIndexedCache_GetManyTTLAndNegativeExpiration(t *testing.T) {
+	var loads int
+	cache := newIndexedBatchTestCache(t, func(_ context.Context, keys []string) ([]*testItem, error) {
+		loads++
+		if loads == 1 {
+			return []*testItem{{Key: "present", Value: "first"}}, nil
+		}
+		require.ElementsMatch(t, []string{"present", "missing"}, keys)
+		return []*testItem{{Key: "present", Value: "updated"}, {Key: "missing", Value: "created"}}, nil
+	})
+	_, err := cache.GetMany(context.Background(), []string{"present", "missing"})
+	require.NoError(t, err)
+	cache.mu.Lock()
+	positiveExpiry := cache.index["present"].expireAt
+	negativeExpiry := cache.index["missing"].expireAt
+	// Expire only the fixture entries, without a new clock/TTL configuration.
+	cache.index["present"].expireAt = time.Now().Add(-time.Second)
+	cache.index["missing"].expireAt = time.Now().Add(-time.Second)
+	cache.mu.Unlock()
+	require.WithinDuration(t, time.Now().Add(time.Minute), positiveExpiry, time.Second)
+	require.WithinDuration(t, time.Now().Add(5*time.Second), negativeExpiry, time.Second)
+	items, err := cache.GetMany(context.Background(), []string{"present", "missing"})
+	require.NoError(t, err)
+	require.Equal(t, "updated", items["present"].Value)
+	require.Equal(t, "created", items["missing"].Value)
+	_, err = cache.GetMany(context.Background(), []string{"present", "missing"})
+	require.NoError(t, err)
+	require.Equal(t, 2, loads)
+}
+
+func TestIndexedCache_GetManyLoadErrorRecovery(t *testing.T) {
+	failure := errors.New("batch unavailable")
+	fail := true
+	loads := 0
+	cache := newIndexedBatchTestCache(t, func(context.Context, []string) ([]*testItem, error) {
+		loads++
+		if fail {
+			return []*testItem{{Key: "cold"}}, failure
+		}
+		return []*testItem{{Key: "cold", Value: "recovered"}}, nil
+	})
+	cache.Set("hot", &testItem{Key: "hot"})
+	items, err := cache.GetMany(context.Background(), []string{"hot", "cold", "missing"})
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, items)
+	cache.mu.RLock()
+	_, coldStored := cache.index["cold"]
+	_, missingStored := cache.index["missing"]
+	cache.mu.RUnlock()
+	require.False(t, coldStored)
+	require.False(t, missingStored, "failed queries must not become negative entries")
+	fail = false
+	items, err = cache.GetMany(context.Background(), []string{"hot", "cold", "missing"})
+	require.NoError(t, err)
+	require.Equal(t, "recovered", items["cold"].Value)
+	_, err = cache.GetMany(context.Background(), []string{"hot", "cold", "missing"})
+	require.NoError(t, err)
+	require.Equal(t, 2, loads)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	items, err = cache.GetMany(ctx, []string{"hot"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, items)
+	loadCtx, cancelLoad := context.WithCancel(context.Background())
+	cache.opts.LoadManyFunc = func(context.Context, []string) ([]*testItem, error) {
+		cancelLoad()
+		return []*testItem{{Key: "canceled-cold"}}, nil
+	}
+	items, err = cache.GetMany(loadCtx, []string{"canceled-cold", "canceled-missing"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, items)
+	cache.mu.RLock()
+	_, canceledPositive := cache.index["canceled-cold"]
+	_, canceledNegative := cache.index["canceled-missing"]
+	cache.mu.RUnlock()
+	require.False(t, canceledPositive)
+	require.False(t, canceledNegative)
+	cache.opts.LoadManyFunc = nil
+	_, err = cache.GetMany(context.Background(), []string{"hot"})
+	require.ErrorContains(t, err, "LoadManyFunc is required")
+	_, err = cache.Get(context.Background(), "hot")
+	require.NoError(t, err, "existing single-key callers must remain compatible")
+}
+
+func TestIndexedCache_GetManyConcurrentSameBatch(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	var loads atomic.Int32
+	cache := newIndexedBatchTestCache(t, func(context.Context, []string) ([]*testItem, error) {
+		if loads.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return []*testItem{{Key: "a"}}, nil
+	})
+	first := startIndexedBatchRead(t, cache, "a", "missing")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("loader did not start")
+	}
+	followers := make([]<-chan indexedBatchReadResult, 8)
+	for i := range followers {
+		followers[i] = startIndexedBatchRead(t, cache, "missing", "a", "a")
+	}
+	unblock()
+	read := awaitIndexedBatchRead(t, first)
+	require.NoError(t, read.err)
+	delete(read.items, "a")
+	for _, result := range followers {
+		read := awaitIndexedBatchRead(t, result)
+		require.NoError(t, read.err)
+		require.Contains(t, read.items, "a", "maps from coalesced reads must be independent")
+		delete(read.items, "a")
+	}
+	require.EqualValues(t, 1, loads.Load())
+	// Canonical flight identity includes epochs, ignores order and duplicates.
+	_, keys, epochs := cache.cachedMany([]string{"new-a", "new-b"})
+	before := cache.manyFlightKey(keys, epochs)
+	_, reordered, sameEpochs := cache.cachedMany([]string{"new-b", "new-a", "new-a"})
+	require.Equal(t, before, cache.manyFlightKey(reordered, sameEpochs))
+	cache.Invalidate("new-a")
+	_, keys, epochs = cache.cachedMany(keys)
+	require.NotEqual(t, before, cache.manyFlightKey(keys, epochs))
+}
+
+func TestIndexedCache_GetManyInvalidationDoesNotRepublish(t *testing.T) {
+	for _, negative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("negative=%t", negative), func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			var loads atomic.Int32
+			cache := newIndexedBatchTestCache(t, func(context.Context, []string) ([]*testItem, error) {
+				if loads.Add(1) == 1 {
+					close(started)
+					<-release
+					if negative {
+						return nil, nil
+					}
+					return []*testItem{{Key: "k", Value: "stale"}}, nil
+				}
+				return []*testItem{{Key: "k", Value: "fresh"}}, nil
+			})
+			old := startIndexedBatchRead(t, cache, "k")
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("loader did not start")
+			}
+			cache.Invalidate("k")
+			// Must finish before the stale batch is unblocked: epoch changes
+			// must detach new readers, not just prevent publication afterward.
+			fresh := awaitIndexedBatchRead(t, startIndexedBatchRead(t, cache, "k"))
+			require.NoError(t, fresh.err)
+			require.Equal(t, "fresh", fresh.items["k"].Value)
+			unblock()
+			stale := awaitIndexedBatchRead(t, old)
+			require.NoError(t, stale.err)
+			item, err := cache.Get(context.Background(), "k")
+			require.NoError(t, err)
+			require.Equal(t, "fresh", item.Value)
+			require.EqualValues(t, 2, loads.Load())
+		})
+	}
+}
+
+func TestIndexedCache_GetManyInvalidationAcrossSingleAndBatch(t *testing.T) {
+	for _, batchFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch-first=%t", batchFirst), func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			var loads atomic.Int32
+			loader := func() (*testItem, error) {
+				if loads.Add(1) == 1 {
+					close(started)
+					<-release
+					return &testItem{Key: "k", Value: "stale"}, nil
+				}
+				return &testItem{Key: "k", Value: "fresh"}, nil
+			}
+			cache := newIndexedBatchTestCache(t, func(context.Context, []string) ([]*testItem, error) {
+				item, err := loader()
+				return []*testItem{item}, err
+			})
+			cache.opts.LoadOneFunc = func(context.Context, string) (*testItem, error) { return loader() }
+			// Actual Get and GetMany calls, in both directions, must share epochs.
+			old := startIndexedCacheRead(t, cache, batchFirst, "k")
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("loader did not start")
+			}
+			cache.Invalidate("k")
+			if batchFirst {
+				item, err := cache.Get(context.Background(), "k")
+				require.NoError(t, err)
+				require.Equal(t, "fresh", item.Value)
+			} else {
+				fresh := awaitIndexedBatchRead(t, startIndexedBatchRead(t, cache, "k"))
+				require.NoError(t, fresh.err)
+				require.Equal(t, "fresh", fresh.items["k"].Value)
+			}
+			unblock()
+			require.NoError(t, awaitIndexedBatchRead(t, old).err)
+			item, ok := cache.GetCached("k")
+			require.True(t, ok)
+			require.Equal(t, "fresh", item.Value)
+		})
+	}
 }
 
 func TestIndexedCache_GetWithAutoLoad(t *testing.T) {

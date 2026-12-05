@@ -1145,6 +1145,36 @@ func (s *APIKeyService) invalidateAPIKeyCaches(ctx context.Context, keys ...stri
 	}
 }
 
+// ensurePersonalAPIKeyAdministered enforces the administration boundary for a
+// personal API key: only its creator or a system owner may archive, delete or
+// otherwise manage its lifecycle. It deliberately does not grant access to the
+// secret value; RevealAPIKey and RotateAPIKey keep their creator-only rule.
+//
+// A delegated (plugin) caller never counts as a direct owner, so it cannot use
+// a plugin installation to manage someone else's personal credential.
+func ensurePersonalAPIKeyAdministered(ctx context.Context, key *ent.APIKey, action string) error {
+	if key == nil || key.Type != apikey.TypePersonal {
+		return nil
+	}
+
+	// A delegated installation never administers a personal credential, even
+	// when its real user happens to be the creator or the system owner.
+	if identity.IsPlugin(ctx) {
+		return privacy.Denyf("a plugin cannot %s a personal API key", action)
+	}
+
+	user, ok := contexts.GetUser(ctx)
+	if !ok || user == nil {
+		return privacy.Denyf("only the personal API key creator or a system owner can %s it", action)
+	}
+
+	if key.UserID != user.ID && !user.IsOwner {
+		return privacy.Denyf("only the personal API key creator or a system owner can %s it", action)
+	}
+
+	return nil
+}
+
 func (s *APIKeyService) bulkUpdateAPIKeyStatus(ctx context.Context, ids []int, status apikey.Status, action string) error {
 	if len(ids) == 0 {
 		return nil
@@ -1184,13 +1214,13 @@ func (s *APIKeyService) bulkUpdateAPIKeyStatus(ctx context.Context, ids []int, s
 	}
 
 	if len(personalKeys) > 0 {
-		user, ok := contexts.GetUser(ctx)
-		if !ok {
-			return fmt.Errorf("user not found in context")
-		}
 		for _, k := range personalKeys {
-			if k.UserID != user.ID && !user.IsOwner {
-				return fmt.Errorf("personal API key %q can only be %sd by its creator or a system owner", k.Name, action)
+			// A per-key failure rolls the whole bulk operation back, including
+			// keys that were already updated inside this loop's transaction.
+			// The original wording is kept so existing callers and tests that
+			// match on it keep working.
+			if err := ensurePersonalAPIKeyAdministered(ctx, k, action); err != nil {
+				return fmt.Errorf("personal API key %q can only be %sd by its creator or a system owner: %w", k.Name, action, err)
 			}
 		}
 	}
@@ -1347,13 +1377,16 @@ func (s *APIKeyService) RotateAPIKey(ctx context.Context, id int, customKey ...s
 // release the original key string for future reuse: the api_keys.key unique
 // index also covers soft-deleted rows, so the stored value must be freed here.
 func (s *APIKeyService) DeleteAPIKey(ctx context.Context, id int) error {
-	oldKey, releasedKey, err := s.deleteAPIKeyRow(ctx, s.db, id)
+	oldKey, releasedKey, err := s.deleteAPIKeyRow(ctx, s.entFromContext(ctx), id)
 	if err != nil {
 		return err
 	}
 
-	// Invalidate caches for both the old and the released key values
-	s.invalidateAPIKeyCaches(ctx, oldKey, releasedKey)
+	// Invalidate caches for both the old and the released key values once the
+	// surrounding transaction (if any) has committed.
+	runAfterCommit(ctx, func(ctx context.Context) {
+		s.invalidateAPIKeyCaches(ctx, oldKey, releasedKey)
+	})
 
 	return nil
 }
@@ -1386,7 +1419,9 @@ func (s *APIKeyService) BulkDeleteAPIKeys(ctx context.Context, ids []int) error 
 		return err
 	}
 
-	s.invalidateAPIKeyCaches(ctx, cacheKeys...)
+	runAfterCommit(ctx, func(ctx context.Context) {
+		s.invalidateAPIKeyCaches(ctx, cacheKeys...)
+	})
 
 	return nil
 }
@@ -1407,6 +1442,10 @@ func (s *APIKeyService) deleteAPIKeyRow(ctx context.Context, client *ent.Client,
 
 	if existing.Status != apikey.StatusArchived {
 		return "", "", fmt.Errorf("%w", ErrAPIKeyNotArchived)
+	}
+
+	if err := ensurePersonalAPIKeyAdministered(ctx, existing, "delete"); err != nil {
+		return "", "", err
 	}
 
 	releasedKey := fmt.Sprintf("%s:deleted:%d", existing.Key, time.Now().UnixNano())

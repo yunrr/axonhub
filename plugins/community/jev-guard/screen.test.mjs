@@ -6,25 +6,35 @@ import { parseRecord, reasonText, viewPolicy } from "./ui/guard/format.js";
 import {
   DEFAULT_CATEGORY_LINES,
   MAX_BRIDGE_QUESTIONS,
+  OMITTED_MARKER,
   anyCheck,
+  billableText,
   blockMessage,
+  categoriesFrom,
+  decide,
+  extractText,
+  readPolicy,
+} from "./lib/screen.js";
+import {
   buildBridgeRequest,
   buildOpenAIRequest,
   buildRequest,
-  categoriesFrom,
-  OMITTED_MARKER,
-  billableText,
-  decide,
   errorDetail,
-  extractText,
   questionsMarker,
   readBridgeJudgment,
   readJudgment,
   readOpenAIJudgment,
-  readPolicy,
-} from "./lib/screen.js";
+} from "./lib/codec.js";
 
 const manifest = JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8"));
+const { PROTOCOLS, PROTOCOL_SYSTEMONE, PROTOCOL_OPENAI, PROTOCOL_BRIDGE } = await import("./ui/guard/protocol.js");
+
+test("manifest protocol choices equal the shared runtime and UI definition", () => {
+  assert.deepEqual(manifest.configSchema.properties.protocol.enum, PROTOCOLS);
+  assert.equal(manifest.configSchema.properties.protocol.default, PROTOCOL_SYSTEMONE);
+  assert.equal(readPolicy({ protocol: PROTOCOL_OPENAI }).protocol, PROTOCOL_OPENAI);
+  assert.equal(readPolicy({ protocol: PROTOCOL_BRIDGE }).protocol, PROTOCOL_BRIDGE);
+});
 
 test("the endpoint defaults to the original URL and accepts an https override", () => {
   assert.equal(readPolicy({}).endpoint, "https://api.typesafe.ai/v1/systemone");
@@ -418,6 +428,28 @@ test("the upstream error body survives into the failure detail", () => {
   assert.equal(errorDetail(null), "");
   assert.equal(errorDetail({ error: "object" }), "");
   assert.equal(errorDetail(""), "");
+});
+
+test("the failure detail redacts the configured key and the usual auth shapes", () => {
+  const key = "sk-live-test-abcdef123456";
+  const echoed = JSON.stringify({
+    error: { message: "Incorrect API key provided: " + key, api_key: key, authorization: "Bearer " + key },
+  });
+  const detail = errorDetail(echoed, key);
+  assert.equal(detail.includes(key), false);
+  assert.equal(detail.includes("Bearer " + key), false);
+  // The shape survives, so an operator can still see which field was rejected.
+  assert.equal(detail.includes('"authorization"'), true);
+  assert.equal(detail.includes("[redacted]"), true);
+  // The redacted JSON is still valid, which keeps the detail readable.
+  assert.doesNotThrow(() => JSON.parse(detail));
+
+  assert.equal(errorDetail("proxy-authorization: Basic abcdefgh123456", key).includes("abcdefgh123456"), false);
+  assert.equal(errorDetail("x-api-key: abcdef123456").includes("abcdef123456"), false);
+  assert.equal(errorDetail("https://host/v1?access_token=zzz1234567890").includes("zzz1234567890"), false);
+  assert.equal(errorDetail("prefix sk-live-othervalue9999 suffix").includes("sk-live-othervalue9999"), false);
+  // A harmless diagnostic is untouched.
+  assert.equal(errorDetail('{"error":"Unsupported value: temperature"}', key), '{"error":"Unsupported value: temperature"}');
 });
 
 test("the bridge protocol sends the question map inside a [questions] marker", () => {
