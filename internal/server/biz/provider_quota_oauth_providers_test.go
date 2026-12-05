@@ -260,7 +260,7 @@ func TestOAuthQuota_RealProviderCheckerRoundTrips(t *testing.T) {
 			require.NotNil(t, stored)
 			require.Equal(t, providerquotastatus.Status(fixture.status), stored.Status)
 			require.Equal(t, provider_quota.IsReadyStatus(fixture.status), stored.Ready)
-			require.True(t, hasQuotaAccountEnvelope(stored.QuotaData))
+			require.Equal(t, float64(1), stored.QuotaData["_quota_accounts_version"])
 			encoded, err := json.Marshal(stored.QuotaData)
 			require.NoError(t, err)
 			for _, entry := range entries {
@@ -276,11 +276,11 @@ func TestOAuthQuota_RealProviderCheckerRoundTrips(t *testing.T) {
 				require.Equal(t, expected.status, row["status"])
 				require.Equal(t, data.APIKeyQuotas[i].Ref, row["ref"])
 				accountData := row["quotaData"].(map[string]any)
-				assertOAuthProviderFixtureLimits(t, fixture.provider, expected.limits, extractQuotaCacheLimits(accountData))
+				assertOAuthProviderFixtureLimits(t, fixture.provider, expected.limits, extractLimitsFromQuotaData(accountData))
 			}
 			cached := env.quota.GetQuotaStatus(env.ctx, ch.ID)
 			require.NotNil(t, cached)
-			require.Equal(t, extractQuotaCacheLimits(decoded), cached.Limits, "saved cache and JSON payload carry the same routing projection")
+			require.Equal(t, extractLimitsFromQuotaData(decoded), cached.Limits, "saved cache and JSON payload carry the same routing projection")
 			env.quota.quotaCache.Delete(ch.ID)
 			env.quota.loadQuotaCache(env.ctx)
 			reloaded := env.quota.GetQuotaStatus(env.ctx, ch.ID)

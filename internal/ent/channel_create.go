@@ -71,6 +71,20 @@ func (_c *ChannelCreate) SetNillableDeletedAt(v *int) *ChannelCreate {
 	return _c
 }
 
+// SetRevision sets the "revision" field.
+func (_c *ChannelCreate) SetRevision(v int64) *ChannelCreate {
+	_c.mutation.SetRevision(v)
+	return _c
+}
+
+// SetNillableRevision sets the "revision" field if the given value is not nil.
+func (_c *ChannelCreate) SetNillableRevision(v *int64) *ChannelCreate {
+	if v != nil {
+		_c.SetRevision(*v)
+	}
+	return _c
+}
+
 // SetType sets the "type" field.
 func (_c *ChannelCreate) SetType(v channel.Type) *ChannelCreate {
 	_c.mutation.SetType(v)
@@ -420,6 +434,10 @@ func (_c *ChannelCreate) defaults() error {
 		v := channel.DefaultDeletedAt
 		_c.mutation.SetDeletedAt(v)
 	}
+	if _, ok := _c.mutation.Revision(); !ok {
+		v := channel.DefaultRevision
+		_c.mutation.SetRevision(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := channel.DefaultStatus
 		_c.mutation.SetStatus(v)
@@ -467,6 +485,9 @@ func (_c *ChannelCreate) defaults() error {
 func (_c *ChannelCreate) check() error {
 	if _, ok := _c.mutation.DeletedAt(); !ok {
 		return &ValidationError{Name: "deleted_at", err: errors.New(`ent: missing required field "Channel.deleted_at"`)}
+	}
+	if _, ok := _c.mutation.Revision(); !ok {
+		return &ValidationError{Name: "revision", err: errors.New(`ent: missing required field "Channel.revision"`)}
 	}
 	if _, ok := _c.mutation.GetType(); !ok {
 		return &ValidationError{Name: "type", err: errors.New(`ent: missing required field "Channel.type"`)}
@@ -540,6 +561,10 @@ func (_c *ChannelCreate) createSpec() (*Channel, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.DeletedAt(); ok {
 		_spec.SetField(channel.FieldDeletedAt, field.TypeInt, value)
 		_node.DeletedAt = value
+	}
+	if value, ok := _c.mutation.Revision(); ok {
+		_spec.SetField(channel.FieldRevision, field.TypeInt64, value)
+		_node.Revision = value
 	}
 	if value, ok := _c.mutation.GetType(); ok {
 		_spec.SetField(channel.FieldType, field.TypeEnum, value)
@@ -796,6 +821,24 @@ func (u *ChannelUpsert) UpdateDeletedAt() *ChannelUpsert {
 // AddDeletedAt adds v to the "deleted_at" field.
 func (u *ChannelUpsert) AddDeletedAt(v int) *ChannelUpsert {
 	u.Add(channel.FieldDeletedAt, v)
+	return u
+}
+
+// SetRevision sets the "revision" field.
+func (u *ChannelUpsert) SetRevision(v int64) *ChannelUpsert {
+	u.Set(channel.FieldRevision, v)
+	return u
+}
+
+// UpdateRevision sets the "revision" field to the value that was provided on create.
+func (u *ChannelUpsert) UpdateRevision() *ChannelUpsert {
+	u.SetExcluded(channel.FieldRevision)
+	return u
+}
+
+// AddRevision adds v to the "revision" field.
+func (u *ChannelUpsert) AddRevision(v int64) *ChannelUpsert {
+	u.Add(channel.FieldRevision, v)
 	return u
 }
 
@@ -1194,6 +1237,27 @@ func (u *ChannelUpsertOne) AddDeletedAt(v int) *ChannelUpsertOne {
 func (u *ChannelUpsertOne) UpdateDeletedAt() *ChannelUpsertOne {
 	return u.Update(func(s *ChannelUpsert) {
 		s.UpdateDeletedAt()
+	})
+}
+
+// SetRevision sets the "revision" field.
+func (u *ChannelUpsertOne) SetRevision(v int64) *ChannelUpsertOne {
+	return u.Update(func(s *ChannelUpsert) {
+		s.SetRevision(v)
+	})
+}
+
+// AddRevision adds v to the "revision" field.
+func (u *ChannelUpsertOne) AddRevision(v int64) *ChannelUpsertOne {
+	return u.Update(func(s *ChannelUpsert) {
+		s.AddRevision(v)
+	})
+}
+
+// UpdateRevision sets the "revision" field to the value that was provided on create.
+func (u *ChannelUpsertOne) UpdateRevision() *ChannelUpsertOne {
+	return u.Update(func(s *ChannelUpsert) {
+		s.UpdateRevision()
 	})
 }
 
@@ -1811,6 +1875,27 @@ func (u *ChannelUpsertBulk) AddDeletedAt(v int) *ChannelUpsertBulk {
 func (u *ChannelUpsertBulk) UpdateDeletedAt() *ChannelUpsertBulk {
 	return u.Update(func(s *ChannelUpsert) {
 		s.UpdateDeletedAt()
+	})
+}
+
+// SetRevision sets the "revision" field.
+func (u *ChannelUpsertBulk) SetRevision(v int64) *ChannelUpsertBulk {
+	return u.Update(func(s *ChannelUpsert) {
+		s.SetRevision(v)
+	})
+}
+
+// AddRevision adds v to the "revision" field.
+func (u *ChannelUpsertBulk) AddRevision(v int64) *ChannelUpsertBulk {
+	return u.Update(func(s *ChannelUpsert) {
+		s.AddRevision(v)
+	})
+}
+
+// UpdateRevision sets the "revision" field to the value that was provided on create.
+func (u *ChannelUpsertBulk) UpdateRevision() *ChannelUpsertBulk {
+	return u.Update(func(s *ChannelUpsert) {
+		s.UpdateRevision()
 	})
 }
 

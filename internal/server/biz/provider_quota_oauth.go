@@ -1,4 +1,4 @@
-// 职责: 将 OAuth 订阅检查适配为既有额度账户观察，并从账户结果派生兼容订阅载荷。
+// 职责: 将 OAuth 订阅检查适配为额度账户观察，并派生现行订阅展示和重置载荷。
 // 关联文件:
 //
 //	internal/server/biz/provider_quota.go
@@ -9,7 +9,7 @@
 // 注意事项:
 //
 //	OAuth 原始 Key 始终为空；内部禁用引用、公开观察哈希与订阅目标分别保存。
-//	_subscriptions 仅为账户结果的兼容展示，不独立计算服务容量。
+//	_subscriptions 仅从账户结果派生展示和重置目标，不独立计算服务容量。
 package biz
 
 import (
@@ -24,27 +24,6 @@ import (
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/server/biz/provider_quota"
 )
-
-func hasQuotaAccountEnvelope(data map[string]any) bool {
-	switch version := data["_quota_accounts_version"].(type) {
-	case int:
-		return version == 1
-	case float64:
-		return version == 1
-	default:
-		return false
-	}
-}
-
-// quotaRoutingDataUntrusted survives removal of stale account display rows.
-// A failed poll can preserve provenance, but cannot certify legacy capacity.
-func quotaRoutingDataUntrusted(data map[string]any) bool {
-	if data["_quota_accounts_untrusted"] == true {
-		return true
-	}
-	_, subscriptions := data["_subscriptions"]
-	return subscriptions && !hasQuotaAccountEnvelope(data)
-}
 
 func (svc *ProviderQuotaService) mergeQuotaAccountRows(data map[string]any, accounts []provider_quota.APIKeyQuota) {
 	if accounts == nil {

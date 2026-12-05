@@ -106,6 +106,7 @@ var schemaGraph = func() *sqlgraph.Schema {
 			channel.FieldCreatedAt:               {Type: field.TypeTime, Column: channel.FieldCreatedAt},
 			channel.FieldUpdatedAt:               {Type: field.TypeTime, Column: channel.FieldUpdatedAt},
 			channel.FieldDeletedAt:               {Type: field.TypeInt, Column: channel.FieldDeletedAt},
+			channel.FieldRevision:                {Type: field.TypeInt64, Column: channel.FieldRevision},
 			channel.FieldType:                    {Type: field.TypeEnum, Column: channel.FieldType},
 			channel.FieldBaseURL:                 {Type: field.TypeString, Column: channel.FieldBaseURL},
 			channel.FieldName:                    {Type: field.TypeString, Column: channel.FieldName},
@@ -1944,6 +1945,11 @@ func (f *ChannelFilter) WhereUpdatedAt(p entql.TimeP) {
 // WhereDeletedAt applies the entql int predicate on the deleted_at field.
 func (f *ChannelFilter) WhereDeletedAt(p entql.IntP) {
 	f.Where(p.Field(channel.FieldDeletedAt))
+}
+
+// WhereRevision applies the entql int64 predicate on the revision field.
+func (f *ChannelFilter) WhereRevision(p entql.Int64P) {
+	f.Where(p.Field(channel.FieldRevision))
 }
 
 // WhereType applies the entql string predicate on the type field.

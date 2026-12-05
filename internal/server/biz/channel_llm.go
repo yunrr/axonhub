@@ -240,15 +240,6 @@ func getAPIKeyProvider(ch *Channel) (auth.APIKeyProvider, error) {
 		return NewChannelAPIKeyContextProvider(auth.NewStaticKeyProvider(enabled[0])), nil
 	}
 
-	// A channel that configures no credential at all targets an unauthenticated
-	// upstream: an empty static provider makes the transformer omit the
-	// Authorization header instead of failing the request. An OAuth-only
-	// channel reaches here too and must keep failing closed, because dropping
-	// its Authorization header would silently strip the account credentials.
-	if isKeylessChannel(ch) {
-		return NewChannelAPIKeyContextProvider(auth.NewStaticKeyProvider("")), nil
-	}
-
 	return nil, fmt.Errorf("no enabled api key configured for channel %s", ch.Name)
 }
 

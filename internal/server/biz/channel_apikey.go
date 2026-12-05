@@ -374,6 +374,16 @@ func (svc *ChannelService) deleteDisabledAPIKeys(ctx context.Context, channelID 
 	}
 
 	result := &DeleteDisabledAPIKeysResult{Success: true}
+	allRefs := ch.Credentials.GetAllCredentialRefs()
+	if len(allRefs) > 0 && lo.EveryBy(allRefs, func(ref string) bool {
+		_, found := keysToDelete[ref]
+		return found
+	}) {
+		// Protect the configured first credential before filtering its full object.
+		// Disabled records above still follow the original request, re-enabling it.
+		delete(keysToDelete, allRefs[0])
+		result.Message = "ONE_KEY_PRESERVED"
+	}
 	newCredentials := ch.Credentials
 
 	if ch.Credentials.IsOAuth() {
@@ -404,24 +414,14 @@ func (svc *ChannelService) deleteDisabledAPIKeys(ctx context.Context, channelID 
 	// credential that was just deleted.
 	if len(newCredentials.VertexAPIKeys) > 0 {
 		keptVertices := make([]objects.VertexAPIKey, 0, len(newCredentials.VertexAPIKeys))
-		removedVertices := make([]objects.VertexAPIKey, 0, len(newCredentials.VertexAPIKeys))
 		for _, credential := range newCredentials.VertexAPIKeys {
 			if _, found := keysToDelete[credential.APIKey]; found {
-				removedVertices = append(removedVertices, credential)
 				continue
 			}
 			keptVertices = append(keptVertices, credential)
 		}
 
 		newCredentials.VertexAPIKeys = keptVertices
-
-		if len(newCredentials.GetAllCredentialRefs()) == 0 && len(removedVertices) > 0 {
-			// Restore the first deleted triple in full so the project and region
-			// binding survives the preserve-last-key rule.
-			preservedVertex := removedVertices[0]
-			newCredentials.VertexAPIKeys = append(newCredentials.VertexAPIKeys, preservedVertex)
-			result.Message = "ONE_KEY_PRESERVED"
-		}
 	}
 
 	// Service account credentials are identity refs like API keys, so they take
@@ -430,56 +430,6 @@ func (svc *ChannelService) deleteDisabledAPIKeys(ctx context.Context, channelID 
 		_, found := keysToDelete[credential.CredentialRef()]
 		return !found
 	})
-
-	// Ensure at least one credential remains. For OAuth channels the preserved
-	// credential stays as an entry; for key channels the first deleted key is
-	// restored. Either way the credential comes back enabled, matching the
-	// historical behaviour for plain API keys — the auto-disable flow
-	// re-disables it explicitly when needed.
-	if len(newCredentials.GetAllCredentialRefs()) == 0 && len(keys) > 0 {
-		restoredKey := keys[0]
-		restored := false
-
-		// Restore the credential back into the shape it came from. Writing a
-		// service account or Vertex key ref into APIKeys would leave the channel
-		// pointing at a credential that cannot authenticate anything.
-		switch {
-		case ch.Credentials.IsOAuth():
-			entries := ch.Credentials.GetAllOAuthCredentials()
-			for i := range entries {
-				if entries[i].ID == restoredKey {
-					newCredentials.OAuths = []objects.NamedOAuthCredentials{entries[i]}
-					restored = true
-					break
-				}
-			}
-		default:
-			for _, credential := range ch.Credentials.VertexServiceAccounts {
-				if credential.CredentialRef() == restoredKey {
-					newCredentials.VertexServiceAccounts = []objects.GCPCredential{credential}
-					restored = true
-					break
-				}
-			}
-			if !restored {
-				for _, credential := range ch.Credentials.VertexAPIKeys {
-					if credential.APIKey == restoredKey {
-						newCredentials.VertexAPIKeys = []objects.VertexAPIKey{credential}
-						restored = true
-						break
-					}
-				}
-			}
-			if !restored {
-				newCredentials.APIKeys = []string{restoredKey}
-				restored = true
-			}
-		}
-
-		if restored {
-			result.Message = "ONE_KEY_PRESERVED"
-		}
-	}
 
 	update := svc.entFromContext(ctx).Channel.UpdateOneID(channelID).
 		Where(guard...).SetDisabledAPIKeys(newDisabledKeys).
@@ -502,8 +452,7 @@ func (svc *ChannelService) deleteDisabledAPIKeys(ctx context.Context, channelID 
 
 // deleteOAuthCredentialEntries removes the given OAuth credential entries from
 // the credentials. Legacy single-OAuth channels (sentinel ref) carry no
-// entries, so nothing to remove there — the ref simply stays in
-// disabled_api_keys.
+// entries; configured-first protection keeps their original credential field.
 func deleteOAuthCredentialEntries(credentials objects.ChannelCredentials, keysToDelete map[string]struct{}) objects.ChannelCredentials {
 	if len(credentials.OAuths) == 0 {
 		return credentials

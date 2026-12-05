@@ -1,4 +1,4 @@
-// 职责: 将兼容订阅载荷适配为现有供应商额度行，并定位明确的重置账户。
+// 职责: 将现行订阅载荷适配为供应商额度行，并定位明确的重置账户。
 // 关联文件:
 //   frontend/src/features/system/data/quotas.ts
 //   frontend/src/components/use-quota-reset.ts
