@@ -47,6 +47,7 @@ async function harness(ids, type = 'codex') {
   queryClient.invalidateQueries = async (value) => { invalidations.push(value); };
   let pending = false, refreshFailure = false;
   const subscriptions = await loadProduction('../features/system/data/quota-subscriptions.ts', {});
+  const mistral = await loadProduction('../features/system/data/mistral-quota.ts', {});
   const quotas = await loadProduction('../features/system/data/quotas.ts', {
     ...subscriptions, useMemo: (fn) => fn(),
     useQuery: (options) => { queryOptions = options; return { data, isLoading: false, isError: false }; },
@@ -76,7 +77,7 @@ async function harness(ids, type = 'codex') {
   };
   const primitive = ({ children }) => React.createElement('span', null, children);
   const ui = new Proxy({}, { get: () => primitive });
-  const bindings = { ...quotas, ...subscriptions, useState, useRef, useMemo: (fn) => fn(), useEffect() {}, useId: () => 'fixture',
+  const bindings = { ...quotas, ...subscriptions, ...mistral, useState, useRef, useMemo: (fn) => fn(), useEffect() {}, useId: () => 'fixture',
     useTranslation: () => ({ t: (key) => key, i18n: { language: 'en' } }),
     useQueryClient: () => queryClient,
     useIsMutating: (filters) => queryClient.isMutating(filters),
