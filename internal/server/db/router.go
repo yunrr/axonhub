@@ -30,11 +30,20 @@ func (d *routerDriver) Exec(ctx context.Context, query string, args, v any) erro
 }
 
 func (d *routerDriver) Query(ctx context.Context, query string, args, v any) error {
-	// Non-Ent queries (raw SQL) or mutations with RETURNING: fall back to master.
+	// Non-Ent queries (raw SQL) or mutations with RETURNING: use master.
 	if ent.QueryFromContext(ctx) == nil {
 		return d.master.Query(ctx, query, args, v)
 	}
-	return d.replica.Query(ctx, query, args, v)
+	return queryWithReplicaFallback(ctx, query, args, v, d.replica, d.master)
+}
+
+func queryWithReplicaFallback(ctx context.Context, query string, args, v any, replica, master dialect.Driver) error {
+	if err := replica.Query(ctx, query, args, v); err == nil {
+		return nil
+	}
+
+	// A transient replica failure must not make an otherwise available read fail.
+	return master.Query(ctx, query, args, v)
 }
 
 func (d *routerDriver) Tx(ctx context.Context) (dialect.Tx, error) {
