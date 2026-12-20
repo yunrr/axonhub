@@ -16,10 +16,12 @@ const output = ts.transpileModule(sourceBody, { compilerOptions: { module: ts.Mo
 const flatten = (node) => !node || typeof node !== 'object' ? [] : [node, ...[node.props?.children].flat(Infinity).flatMap(flatten)];
 const types = ['requests', 'usage_logs', 'request_bodies', 'response_bodies', 'response_chunks'];
 function fixture() {
-  return { storeChunks: false, livePreview: false, storeRequestBody: true, storeResponseBody: true, cleanupOptions: types.map((resourceType) => ({ resourceType, enabled: false, cleanupDays: 0 })) };
+  return { storeChunks: false, livePreview: false, storeRequestBody: true, discardBase64Media: false, requestBodyZstd: false, storeResponseBody: true, cleanupOptions: types.map((resourceType) => ({ resourceType, enabled: false, cleanupDays: 0 })) };
 }
-function harness(initial = fixture()) {
+function harness(initial = fixture(), { canWrite = true } = {}) {
   let policy = initial, loading = false, cursor = 0, effectCursor = 0;
+  let queryState = { isPending: false, isError: false, isFetching: false }, mutationError = false;
+  let refetches = 0;
   const slots = [], effectDeps = [], effects = [], calls = [];
   let mutate = async (input) => { policy = structuredClone(input); };
   const deps = {
@@ -29,8 +31,9 @@ function harness(initial = fixture()) {
     useEffect: (callback, args) => { const index = effectCursor++; if (!effectDeps[index] || args.some((arg, i) => arg !== effectDeps[index][i])) { effectDeps[index] = args; effects.push(callback); } },
     useTranslation: () => ({ t: (key) => key, i18n: { language: 'en' } }),
     useSystemContext: () => ({ isLoading: loading, setIsLoading: (next) => { loading = next; } }),
-    useStoragePolicy: () => ({ data: policy, isLoading: false }),
-    useUpdateStoragePolicy: () => ({ isPending: loading, mutateAsync: async (input) => { calls.push(structuredClone(input)); return mutate(input); } }),
+    usePermissions: () => ({ hasSystemScope: (scope) => scope === 'write_settings' && canWrite }),
+    useStoragePolicy: () => ({ data: policy, ...queryState, refetch: async () => { refetches++; } }),
+    useUpdateStoragePolicy: () => ({ isPending: loading, isError: mutationError, mutateAsync: async (input) => { calls.push(structuredClone(input)); try { const result = await mutate(input); mutationError = false; return result; } catch (error) { mutationError = true; throw error; } } }),
     useTriggerGcCleanup: () => ({ isPending: false, mutate: () => assert.fail('GC must never run') }),
     previewGcCleanup: () => assert.fail('preview must never run'),
   };
@@ -41,7 +44,7 @@ function harness(initial = fixture()) {
   const row = (tree, type) => flatten(tree).find((node) => node.props?.id === `storage-cleanup-option-${type}`);
   const toggle = (tree, type, enabled) => flatten(row(tree, type)).find((node) => node.type === 'Switch').props.onCheckedChange(enabled);
   const save = (tree) => flatten(tree).find((node) => node.type === 'Button' && node.props.onClick?.name === 'handleSave');
-  return { render, toggle, save, row, calls, getPolicy: () => structuredClone(policy), setPolicy: (next) => { policy = next; }, setMutation: (next) => { mutate = next; }, isLoading: () => loading };
+  return { render, toggle, save, row, calls, getPolicy: () => structuredClone(policy), setPolicy: (next) => { policy = next; }, setMutation: (next) => { mutate = next; }, setQueryState: (next) => { queryState = { ...queryState, ...next }; }, refetches: () => refetches, isLoading: () => loading };
 }
 
 test('disabled zero-day options execute real save payload, re-read as zero, and retain unrelated flags', async () => {
@@ -113,4 +116,38 @@ test('real save handler consumes failure, releases loading, retains draft and su
   assert.deepEqual(h.calls[1], h.calls[0]);
   assert.deepEqual(h.getPolicy(), h.calls[1]);
   assert.equal(h.save(h.render()).props.disabled, true);
+});
+
+test('query failure cannot save defaults and retry recovers the saved policy', async () => {
+  const h = harness();
+  h.setQueryState({ isError: true });
+  const failed = h.render();
+  assert.equal(h.save(failed), undefined);
+  assert.ok(flatten(failed).some((node) => node.props?.role === 'alert'));
+  await flatten(failed).find((node) => node.type === 'Button').props.onClick();
+  assert.equal(h.refetches(), 1);
+  h.setQueryState({ isFetching: true });
+  assert.equal(h.save(h.render()), undefined);
+  h.setQueryState({ isError: false, isFetching: false });
+  assert.equal(h.save(h.render()).props.disabled, true);
+  assert.equal(h.calls.length, 0);
+});
+
+test('read-only policy disables mutation controls and successful save clears only the pending draft', async () => {
+  const readonly = harness(fixture(), { canWrite: false });
+  const tree = readonly.render();
+  assert.equal(readonly.save(tree).props.disabled, true);
+  assert.ok(flatten(tree).filter((node) => node.type === 'Switch').every((node) => node.props.disabled));
+  const h = harness();
+  const toggle = (id, value) => flatten(h.render()).find((node) => node.props?.id === id).props.onCheckedChange(value);
+  toggle('storage-policy-request-body-zstd', true);
+  toggle('storage-policy-discard-base64-media', true);
+  await h.save(h.render()).props.onClick();
+  assert.equal(h.calls[0].requestBodyZstd, true);
+  assert.equal(h.calls[0].discardBase64Media, true);
+  assert.equal(h.save(h.render()).props.disabled, true);
+  toggle('storage-policy-live-preview', true);
+  await h.save(h.render()).props.onClick();
+  assert.equal(Object.hasOwn(h.calls[1], 'requestBodyZstd'), false);
+  assert.equal(h.calls[1].discardBase64Media, true);
 });

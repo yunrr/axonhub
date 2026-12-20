@@ -1223,6 +1223,8 @@ test('period quota hint keys are aligned between en and zh-CN locales', () => {
 // Only translations and tooltip portals are replaced, as in the render harnesses
 // above; percentages, ownership filtering, reset markers and JSX are production code.
 const apiKeyFunctionNames = [
+  'CodexCreditBalance',
+  'isResetCreditUnexpired',
   'APIKeyQuotaList',
   'MistralQuotaList',
   'MistralKeyDetails',
@@ -1250,9 +1252,9 @@ const quotaDataAst = ts.createSourceFile('quotas.ts', read('features/system/data
 const quotaParserNodes = quotaDataAst.statements.filter(
   (node) =>
     ts.isFunctionDeclaration(node) &&
-    ['formatQuotaBalance', 'parseQuotaBalances', 'optionalNumber', 'optionalString'].includes(node.name?.text)
+    ['formatCodexCreditBalance', 'formatQuotaBalance', 'parseQuotaBalances', 'optionalNumber', 'optionalString'].includes(node.name?.text)
 );
-assert.equal(quotaParserNodes.length, 4);
+assert.equal(quotaParserNodes.length, 5);
 const quotaRowNode = badgesAst.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'QuotaRow');
 const quotaReturn = quotaRowNode.body.statements.find(ts.isReturnStatement).expression;
 const quotaJsx = ts.isParenthesizedExpression(quotaReturn) ? quotaReturn.expression : quotaReturn;
@@ -1262,6 +1264,7 @@ const affectedQuotaBranches = quotaJsx.children.filter((node) => {
   return (
     /quota\.apiKeyQuotas\.length > \d/.test(condition) ||
     [
+      "channel.type === 'codex'",
       "channel.type === 'opencode_go'",
       "channel.type === 'zhipu'",
       "channel.type === 'deepseek'",
@@ -1269,8 +1272,13 @@ const affectedQuotaBranches = quotaJsx.children.filter((node) => {
     ].some((provider) => condition.includes(provider))
   );
 });
-assert.equal(affectedQuotaBranches.length, 6);
+assert.equal(affectedQuotaBranches.length, 7);
+const resetHelpersAst = ts.createSourceFile('quota-subscriptions.ts', read('features/system/data/quota-subscriptions.ts'), ts.ScriptTarget.Latest, true);
+const resetHelpers = resetHelpersAst.statements.filter((node) => ts.isFunctionDeclaration(node) &&
+  ['canAttemptSubscriptionReset', 'isSubscriptionResetCreditCurrent'].includes(node.name?.text));
+assert.equal(resetHelpers.length, 2);
 const apiKeyRenderModule = [
+  ...resetHelpers.map((node) => node.getText(resetHelpersAst)),
   'const table = ' + JSON.stringify(enPeriodQuota) + ';',
   'function t(key, params) {',
   // currencies.format is the shared i18next currency formatter; mirror it with Intl.
@@ -1282,6 +1290,13 @@ const apiKeyRenderModule = [
   'const { useState, useId } = React;',
   'function useTranslation() { return { t, i18n: { language: "en" } }; }',
   'function useGeneralSettings() { return { data: { currencyCode: "USD" } }; }',
+  'function Button({ disabled, children }) { return <button disabled={disabled}>{children}</button>; }',
+  'function Zap() { return null; }',
+  'const isResetting = false, isSubscription = false, resetDialogOpen = false, resetCredits = [];',
+  'const setResetDialogOpen = () => {}, handleResetCodexQuota = () => {}, handleResetCodexQuotaClick = () => {};',
+  'function Dialog({ open, children }) { return open ? children : null; }',
+  'const DialogContent = React.Fragment, DialogHeader = React.Fragment, DialogTitle = React.Fragment, DialogDescription = React.Fragment, DialogFooter = React.Fragment;',
+  'const resetQuota = undefined;',
   read('features/system/data/mistral-quota.ts'),
   'function Tooltip({ children }) { return children; }',
   'function TooltipTrigger({ children }) { return children; }',
@@ -1298,6 +1313,8 @@ const apiKeyRenderModule = [
   ...apiKeyFunctionNodes.map((node) => node.getText(badgesAst)),
   'export default function QuotaDetails({ channel }) {',
   '  const quota = channel.quotaStatus;',
+  '  const status = quota.status;',
+  '  const canAttemptReset = canAttemptSubscriptionReset(channel);',
   '  return <>' + affectedQuotaBranches.map((node) => node.getText(badgesAst)).join('\n') + '</>;',
   '}',
   'export { APIKeyQuotaDetails, APIKeyBalanceRows, MistralQuotaList, MistralKeyDetails, quotaAccountState };',
@@ -1377,6 +1394,74 @@ function renderKeyDetailsExpanded(accounts) {
     Date.now = realNow;
   }
 }
+
+test('Codex shows extra credits alongside exhausted usage without enabling a quota reset', () => {
+  const channel = perKeyChannel([], {
+    type: 'codex',
+    status: 'exhausted',
+    limits: [keyWindow('5h', 1)],
+    quotaData: {
+      rate_limit: { primary_window: { used_percent: 100 } },
+      credits: { has_credits: true, unlimited: false, balance: '12.3456' },
+      _resets: { supported: true, resets: [] },
+    },
+  });
+  assert.equal(badgePercent(channel), 100);
+  const html = renderKeyDetails(channel);
+  assert.match(html, /100% used.*Credit balance.*12\.3456 Credits.*Available resets.*0 remaining/);
+  assert.match(html, /<button disabled="">Reset quota now<\/button>/);
+  assert.doesNotMatch(html, /\$|USD/);
+});
+
+for (const [balance, expected] of [
+  [0, '0'],
+  ['0.00000', '0'],
+  ['-0.0000', '0'],
+  ['-0e-12', '0'],
+  ['0.0000000000000000123456789', '<0.0001'],
+  [0.00009999, '<0.0001'],
+  ['0.000099999999999999999999', '<0.0001'],
+  ['1e-325', '<0.0001'],
+  ['9.999999999999999999e-5', '<0.0001'],
+  ['0.0001', '0.0001'],
+  ['1.0000E-4', '0.0001'],
+  ['100e-6', '0.0001'],
+  ['0.000012345E+1', '0.0001'],
+  [0.00014, '0.0001'],
+  ['12.340000', '12.34'],
+  ['12.34565', '12.3457'],
+  ['1.234565e1', '12.3457'],
+  [9.99999, '10'],
+]) {
+  test(`Codex displays the balance ${balance} as ${expected} Credits`, () => {
+    const html = renderKeyDetails(perKeyChannel([], { type: 'codex', quotaData: { credits: { balance } } }));
+    assert.ok(html.includes(`>${expected.replace('<', '&lt;')} Credits<`));
+  });
+}
+
+test('Codex credit display distinguishes unknown, unlimited and legacy data', () => {
+  const render = (quotaData) => renderKeyDetails(perKeyChannel([], { type: 'codex', quotaData }));
+  for (const quotaData of [{}, { credits: null }]) {
+    assert.doesNotMatch(render(quotaData), /Credit balance/);
+  }
+  for (const balance of [undefined, null, '', ' ', 'invalid', '1e-', '1e999', Infinity]) {
+    const html = render({ credits: { has_credits: false, balance } });
+    assert.match(html, /Credit balance.*>Unknown</);
+    assert.doesNotMatch(html, /0 Credits/);
+  }
+  assert.match(render({ credits: { has_credits: true } }), /Available \(balance unknown\)/);
+  assert.match(render({ credits: { unlimited: true, balance: '0' } }), /Credit balance.*>Unlimited</);
+});
+
+test('Codex balances use the Credits unit in both locales', () => {
+  const zhSystem = JSON.parse(read('locales/zh-CN/system.json'));
+  assert.equal(enSystem['quota.codex.creditBalance'], 'Credit balance');
+  assert.equal(zhSystem['quota.codex.creditBalance'], '积分余额');
+  for (const locale of [enSystem, zhSystem]) {
+    assert.ok(locale['quota.codex.balanceUnknown']);
+    assert.equal(locale['quota.codex.creditBalanceValue'], '{{balance}} Credits');
+  }
+});
 
 test('the collapsed per-key view shows one capacity meter per window and hides key rows', () => {
   const accounts = [
