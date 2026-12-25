@@ -157,10 +157,11 @@ func TestFetchModelsRefusesChangedEndpointForNonAPIKeyCredential(t *testing.T) {
 // shared judgment must not turn a genuinely keyless channel into a failure.
 func TestFetchModelsKeylessChannelStaysAnonymous(t *testing.T) {
 	var calls atomic.Int32
-	var authHeader string
+	var observed atomic.Pointer[http.Header]
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		authHeader = r.Header.Get("Authorization")
+		headers := r.Header.Clone()
+		observed.Store(&headers)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"relay-model"}]}`))
 	}))
@@ -175,6 +176,9 @@ func TestFetchModelsKeylessChannelStaysAnonymous(t *testing.T) {
 		SetType(channel.TypeOpenai).
 		SetBaseURL("http://127.0.0.1:1/v1").
 		SetCredentials(objects.ChannelCredentials{GCP: emptyGCPCredential()}).
+		SetSettings(&objects.ChannelSettings{
+			OverrideHeaders: []objects.HeaderEntry{{Key: "X-Model-Route", Value: "stored-preview"}},
+		}).
 		SetSupportedModels([]string{"relay-model"}).
 		SetDefaultTestModel("relay-model").
 		Save(ctx)
@@ -193,7 +197,69 @@ func TestFetchModelsKeylessChannelStaysAnonymous(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, result.Error)
 	require.Equal(t, int32(1), calls.Load())
-	require.Empty(t, authHeader, "an anon form-persisted blank GCP object is still keyless")
+	headers := observed.Load()
+	require.NotNil(t, headers)
+	require.Empty(t, headers.Get("Authorization"), "an anon form-persisted blank GCP object is still keyless")
+	require.Empty(t, headers.Get("X-Model-Route"), "legacy saved headers are also bound to the saved endpoint")
+}
+
+func TestClaudeCodeCatalogBindsSavedHeadersToChannel(t *testing.T) {
+	db := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_claude_headers?mode=memory&_fk=0")
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := authz.WithSystemBypass(t.Context(), "test")
+	settings := &objects.ChannelSettings{HeaderOverrideOperations: []objects.OverrideOperation{
+		{Op: objects.OverrideOpSet, Path: "X-Catalog-Route", Value: "stored-preview"},
+	}}
+	ch := db.Channel.Create().SetName("catalog-channel").SetType(channel.TypeClaudecode).
+		SetBaseURL(claudeCodeAPI).SetCredentials(objects.ChannelCredentials{}).SetSettings(settings).
+		SetSupportedModels([]string{"test-model"}).SetDefaultTestModel("test-model").SaveX(ctx)
+	var requests []*http.Request
+	client := httpclient.NewHttpClientWithClient(&http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req)
+		return claudeCatalogResponse(http.StatusOK, `{"data":[{"id":"test-model"}],"has_more":false}`), nil
+	})})
+	fetcher := NewModelFetcher(client, &ChannelService{AbstractService: &AbstractService{db: db}})
+	draft := `{"access_token":"draft-fixture"}`
+	input := FetchModelsInput{ChannelID: &ch.ID, ChannelType: ch.Type.String(), BaseURL: claudeCodeAPI, APIKey: &draft}
+	for _, tc := range []struct {
+		name, savedBase, wantHeader string
+		savedType                   channel.Type
+	}{
+		{"same saved channel", claudeCodeAPI, "stored-preview", channel.TypeClaudecode},
+		{"changed base URL", "https://relay.example.test", "", channel.TypeClaudecode},
+		{"changed type", claudeCodeAPI, "", channel.TypeOpenai},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db.Channel.UpdateOneID(ch.ID).SetBaseURL(tc.savedBase).SetType(tc.savedType).SaveX(ctx)
+			requests = nil
+			result, err := fetcher.FetchModels(ctx, input)
+			require.NoError(t, err)
+			require.False(t, result.Fallback)
+			require.Equal(t, []ModelIdentify{{ID: "test-model"}}, result.Models)
+			require.Len(t, requests, 1)
+			require.Equal(t, "/v1/models", requests[0].URL.Path)
+			require.Equal(t, "Bearer draft-fixture", requests[0].Header.Get("Authorization"))
+			require.Equal(t, tc.wantHeader, requests[0].Header.Get("X-Catalog-Route"))
+		})
+	}
+
+	t.Run("changed base still uses the saved proxy when no override is supplied", func(t *testing.T) {
+		var attempts atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		t.Cleanup(proxy.Close)
+		withProxy := *settings
+		withProxy.Proxy = &httpclient.ProxyConfig{Type: httpclient.ProxyTypeURL, URL: proxy.URL}
+		db.Channel.UpdateOneID(ch.ID).SetType(channel.TypeClaudecode).SetBaseURL("https://relay.example.test").SetSettings(&withProxy).SaveX(ctx)
+		requests = nil
+		result, err := fetcher.FetchModels(ctx, input)
+		require.NoError(t, err)
+		require.True(t, result.Fallback)
+		require.Equal(t, int32(1), attempts.Load())
+		require.Empty(t, requests)
+	})
 }
 
 // TestClaudeCodeCatalogFallbackReasonSource pins the fallback source the UI

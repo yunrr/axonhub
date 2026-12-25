@@ -114,6 +114,9 @@ func (Channel) Fields() []ent.Field {
 				"commandcode_anthropic",
 				"typesafe",
 				"cloudflare",
+				"opencode",
+				"opencode_responses",
+				"opencode_anthropic",
 			).
 			Annotations(
 				entgql.OrderField("TYPE"),

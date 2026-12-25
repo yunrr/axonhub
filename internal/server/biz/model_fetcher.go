@@ -16,9 +16,12 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/objects"
+	"github.com/looplj/axonhub/internal/pkg/xerrors"
+	"github.com/looplj/axonhub/internal/scopes"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/oauth"
 	"github.com/looplj/axonhub/llm/transformer/cline"
@@ -410,6 +413,14 @@ func firstStoredModelFetchAPIKey(ch *ent.Channel) string {
 		return ""
 	}
 
+	if isOpencodeChannelType(ch.Type) {
+		// Use the same enabled pool as inference, without advancing rotation.
+		key, _ := lo.Find(ch.Credentials.GetEnabledAPIKeys(ch.DisabledAPIKeys), func(key string) bool {
+			return strings.TrimSpace(key) != ""
+		})
+		return key
+	}
+
 	if ch.Credentials.APIKey != "" {
 		return ch.Credentials.APIKey
 	}
@@ -446,6 +457,9 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 	if input.ChannelType == channel.TypeAntigravity.String() {
 		models, err := f.fetchAntigravityModels(ctx, input)
 		if err != nil {
+			if coded, ok := xerrors.IsCodedError(err); ok && coded.Code == xerrors.ErrCodeForbidden {
+				return nil, err
+			}
 			return &FetchModelsResult{Models: []ModelIdentify{}, Error: lo.ToPtr(err.Error())}, nil
 		}
 		return &FetchModelsResult{Models: models}, nil
@@ -458,6 +472,9 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 
 	if input.ChannelType == channel.TypeCline.String() {
 		httpClient := f.httpClient
+		if input.Proxy != nil {
+			httpClient = f.httpClient.WithProxy(input.Proxy)
+		}
 		if input.ChannelID != nil {
 			ch, err := f.channelService.entFromContext(ctx).Channel.Get(ctx, *input.ChannelID)
 			if err != nil {
@@ -466,7 +483,7 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 					Error:  lo.ToPtr(fmt.Sprintf("failed to get channel: %v", err)),
 				}, nil
 			}
-			if ch.Settings != nil && ch.Settings.Proxy != nil {
+			if input.Proxy == nil && ch.Settings != nil && ch.Settings.Proxy != nil {
 				httpClient = f.httpClient.WithProxy(ch.Settings.Proxy)
 			}
 		}
@@ -484,12 +501,14 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 		proxyConfig       *httpclient.ProxyConfig
 		headerOverrideOps []objects.OverrideOperation
 		codexChannel      *ent.Channel
-		savedChannel      *ent.Channel
+		trustedChannel    *ent.Channel
 	)
 
 	if input.APIKey != nil && *input.APIKey != "" {
 		apiKey = *input.APIKey
 	}
+
+	proxyConfig = input.Proxy
 
 	if input.ChannelID != nil {
 		ch, err := f.channelService.entFromContext(ctx).Channel.Get(ctx, *input.ChannelID)
@@ -500,14 +519,17 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			}, nil
 		}
 
-		savedChannel = ch
-		if ch.Type == channel.TypeClaudecode && apiKey == "" &&
-			ch.Credentials.IsOAuth() && fetchModelsInputMatchesChannel(input, ch) {
+		matchesChannel := fetchModelsInputMatchesChannel(input, ch)
+		// Stored headers are authentication material too, regardless of their names.
+		if matchesChannel || fetchModelsInputMatchesOpenAIRealtime(input, ch) {
+			trustedChannel = ch
+		}
+		if ch.Type == channel.TypeClaudecode && apiKey == "" && ch.Credentials.IsOAuth() && matchesChannel {
 			return f.claudeCodeCatalog(ctx, input, "", ch, mode), nil
 		}
 
 		if input.ChannelType != channel.TypeClaudecode.String() && ch.Type != channel.TypeClaudecode && ch.Credentials.IsOAuth() && (ch.Type != channel.TypeCodex ||
-			(apiKey == "" && fetchModelsInputMatchesChannel(input, ch))) {
+			(apiKey == "" && matchesChannel)) {
 			if ch.Type == channel.TypeCodex && codex.SupportsModelCatalog(ch.BaseURL) {
 				codexChannel = ch
 			} else if models := f.getDefaultModelsByType(ctx, ch.Type); models != nil {
@@ -516,24 +538,17 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 		}
 
 		if apiKey == "" {
-			storedAPIKey := firstStoredModelFetchAPIKey(ch)
-			matchesChannel := fetchModelsInputMatchesChannel(input, ch)
-			// A stored credential is bound to the endpoint it was configured
-			// for: never forward it to a changed channel type or base URL. The
-			// caller can still discover the new endpoint by supplying its key.
-			// Two cases may still reuse the stored key: a keyless channel has no
-			// credential to leak, and an OpenAI realtime base URL belongs to the
-			// channel's own settings.
-			if !matchesChannel && !fetchModelsInputMatchesOpenAIRealtime(input, ch) && channelHasStoredCredentials(ch) {
+			if trustedChannel == nil && channelHasStoredCredentials(ch) {
 				return &FetchModelsResult{
 					Models: []ModelIdentify{},
 					Error:  lo.ToPtr("cannot reuse the stored API key for a changed channel type or base URL"),
 				}, nil
 			}
 
-			apiKey = storedAPIKey
-			// A keyless channel has no stored credential to protect, so its new
-			// endpoint is still fetched — unauthenticated — instead of failing.
+			// A changed endpoint for a keyless channel can still be fetched anonymously.
+			if trustedChannel != nil {
+				apiKey = firstStoredModelFetchAPIKey(trustedChannel)
+			}
 			if matchesChannel || input.BaseURL == "" {
 				input.BaseURL = ch.BaseURL
 			}
@@ -542,21 +557,33 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			}
 		}
 
-		if ch.Type == channel.TypeGeminiVertex {
-			if credential, ok := ch.Credentials.VertexAPIKey(apiKey); ok {
-				if input.ProjectID == nil || strings.TrimSpace(*input.ProjectID) == "" {
-					input.ProjectID = lo.ToPtr(credential.ProjectID)
+		if trustedChannel != nil {
+			headerOverrideOps = channelHeaderOverrideOperations(trustedChannel)
+			usesStoredMaterial := len(headerOverrideOps) > 0
+			if ch.Type == channel.TypeGeminiVertex {
+				if credential, ok := ch.Credentials.VertexAPIKey(apiKey); ok {
+					if input.ProjectID == nil || strings.TrimSpace(*input.ProjectID) == "" {
+						input.ProjectID = lo.ToPtr(credential.ProjectID)
+						usesStoredMaterial = true
+					}
+					if input.Region == nil || strings.TrimSpace(*input.Region) == "" {
+						input.Region = lo.ToPtr(credential.Region)
+						usesStoredMaterial = true
+					}
 				}
-				if input.Region == nil || strings.TrimSpace(*input.Region) == "" {
-					input.Region = lo.ToPtr(credential.Region)
+			}
+
+			// The resolver already guards saved-key requests. A draft can use a
+			// caller-supplied proxy without that grant only if it uses no saved material.
+			if usesStoredMaterial && input.Proxy != nil && strings.TrimSpace(lo.FromPtr(input.APIKey)) != "" {
+				if err := authz.RequireSystemUserScope(ctx, scopes.ScopeWriteChannels); err != nil {
+					return nil, err
 				}
 			}
 		}
 
-		if ch.Settings != nil {
+		if proxyConfig == nil && ch.Settings != nil {
 			proxyConfig = ch.Settings.Proxy
-
-			headerOverrideOps = channelHeaderOverrideOperations(ch)
 		}
 	}
 
@@ -566,7 +593,9 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			return claudeCodePreset(catalogNoCredentials), nil
 		}
 		if isClaudeCodeCatalogCredential(apiKey) {
-			return f.claudeCodeCatalog(ctx, input, apiKey, savedChannel, mode), nil
+			// The saved proxy is a transport choice, independent of saved header reuse.
+			input.Proxy = proxyConfig
+			return f.claudeCodeCatalog(ctx, input, apiKey, trustedChannel, mode), nil
 		}
 	}
 	thirdPartyCodexCatalog := channelType == channel.TypeCodex && codexChannel == nil && !isOAuthJSON(apiKey)
@@ -600,6 +629,12 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 		return &FetchModelsResult{
 			Models: []ModelIdentify{},
 			Error:  lo.ToPtr(fmt.Sprintf("invalid channel type: %v", err)),
+		}, nil
+	}
+	if isOpencodeChannelType(channelType) && strings.TrimSpace(apiKey) == "" {
+		return &FetchModelsResult{
+			Models: []ModelIdentify{},
+			Error:  lo.ToPtr("API key is required"),
 		}, nil
 	}
 	if isCommandCodeChannelType(channelType) {
@@ -691,14 +726,15 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 		}
 		parse = parseThirdPartyCodexModels
 	} else if apiKey != "" {
-		if isCommandCodeChannelType(channelType) {
-			// Command Code authenticates with a Bearer API key, never X-Api-Key.
+		switch {
+		case isCommandCodeChannelType(channelType), isOpencodeChannelType(channelType):
+			// Use Bearer directly for these gateways, including their Anthropic variants.
 			req.Headers.Set("Authorization", "Bearer "+apiKey)
-		} else if channelType.UsesAnthropicModelAPI() {
+		case channelType.UsesAnthropicModelAPI():
 			req.Headers.Set("X-Api-Key", apiKey)
-		} else if channelType.IsGemini() {
+		case channelType.IsGemini():
 			req.Headers.Set("X-Goog-Api-Key", apiKey)
-		} else {
+		default:
 			req.Headers.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
@@ -733,7 +769,7 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 	}
 
 	execute := httpClient.Do
-	if channelType.UsesAnthropicModelAPI() && !isCommandCodeChannelType(channelType) {
+	if channelType.UsesAnthropicModelAPI() && !isCommandCodeChannelType(channelType) && !isOpencodeChannelType(channelType) {
 		execute = func(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
 			resp, err := httpClient.Do(ctx, req)
 			if err == nil && resp.StatusCode == http.StatusOK {
@@ -956,6 +992,21 @@ func (f *ModelFetcher) prepareModelsEndpointWithVertexBinding(channelType channe
 	baseURL = httpModelsBaseURL(baseURL)
 
 	switch {
+	case isOpencodeChannelType(channelType):
+		if useRawURL {
+			return baseURL + "/models", headers
+		}
+
+		baseURL = strings.TrimSuffix(baseURL, "/openai/v1")
+		baseURL = strings.TrimSuffix(baseURL, "/openai")
+		baseURL = strings.TrimSuffix(baseURL, "/anthropic/v1")
+		baseURL = strings.TrimSuffix(baseURL, "/anthropic")
+
+		if strings.HasSuffix(baseURL, "/v1") {
+			return baseURL + "/models", headers
+		}
+
+		return baseURL + "/v1/models", headers
 	case channelType.IsAnthropic() || channelType == channel.TypeClaudecode:
 		headers.Set("Anthropic-Version", "2023-06-01")
 
@@ -1116,11 +1167,63 @@ func ExtractJSONArray(body []byte, target any) error {
 	return fmt.Errorf("failed to unmarshal any JSON array")
 }
 
+// opencodeModelAPIKeys maps each OpenCode Console channel type to the protocol
+// families its discovery should sync. The inference model list reports each
+// model's protocols in its "api" object; the OpenAI-compatible channel syncs
+// chat-completions and embeddings models, while responses-only models belong on
+// the dedicated responses channel so endpoint selection never pairs a model
+// with an unsupported protocol route.
+var opencodeModelAPIKeys = map[channel.Type][]string{
+	channel.TypeOpencode:          {"chat-completions", "embeddings"},
+	channel.TypeOpencodeResponses: {"responses"},
+	channel.TypeOpencodeAnthropic: {"messages"},
+}
+
+func filterOpencodeModelItems(channelType channel.Type, items []json.RawMessage) ([]json.RawMessage, error) {
+	allowed := opencodeModelAPIKeys[channelType]
+	if len(allowed) == 0 {
+		return items, nil
+	}
+
+	filtered := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		var model struct {
+			API map[string]json.RawMessage `json:"api"`
+		}
+		if err := json.Unmarshal(item, &model); err != nil {
+			return nil, fmt.Errorf("failed to parse OpenCode model API metadata: %w", err)
+		}
+
+		// Minimal/outage model lists may omit api metadata; keep those rows so
+		// an upstream metadata outage does not empty the model sync.
+		if len(model.API) == 0 {
+			filtered = append(filtered, item)
+			continue
+		}
+
+		for _, key := range allowed {
+			if _, ok := model.API[key]; ok {
+				filtered = append(filtered, item)
+				break
+			}
+		}
+	}
+
+	return filtered, nil
+}
+
 // parseModelsResponse parses the models response from the provider API.
 func (f *ModelFetcher) parseModelsResponse(channelType channel.Type, body []byte) ([]ModelIdentify, error) {
 	rawItems, geminiModels, err := extractRawModelResponse(body)
 	if err != nil {
 		return nil, err
+	}
+
+	if isOpencodeChannelType(channelType) {
+		rawItems, err = filterOpencodeModelItems(channelType, rawItems)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	models := make([]ModelIdentify, 0, len(rawItems)+len(geminiModels))

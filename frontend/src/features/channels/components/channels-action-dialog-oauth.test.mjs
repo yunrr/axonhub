@@ -1,6 +1,7 @@
 // 职责: 执行个人 OAuth hook、列表和生产目录 handler，验证旧条目回显与草稿请求边界。
 // 关联文件:
 //   frontend/src/features/channels/components/channels-action-dialog.tsx
+//   frontend/src/features/channels/components/channels-fetch-models-proxy.ts
 //   frontend/src/features/channels/hooks/use-oauth-subscriptions.ts
 //   frontend/src/features/channels/components/oauth-subscription-list.tsx
 // 注意事项: React 调度/UI primitives 隔离；不挂载 DOM，不调用网络或刷新真实凭证。
@@ -10,6 +11,7 @@ import { createRequire, registerHooks } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 import { loadChannelSchema } from '../data/load-channel-schema.mjs';
+import { buildFetchModelsProxy } from './channels-fetch-models-proxy.ts';
 
 const require = createRequire(import.meta.url);
 await loadChannelSchema();
@@ -28,13 +30,13 @@ function execute(source, deps) {
   new Function(...Object.keys(deps), 'exports', 'require', output)(...Object.values(deps), exports, require);
   return exports;
 }
-function variable(name) {
+function variable(name, source = ast) {
   let found;
   function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name) found = node.initializer;
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === name) found = node.initializer;
     ts.forEachChild(node, visit);
   }
-  visit(ast);
+  visit(source);
   assert.ok(found, name);
   return found;
 }
@@ -136,17 +138,30 @@ test('named Codex and Claude channels echo official mode, canonical Codex URL an
   assert.equal(helpers.getSavedAuthMode({ type: 'codex', credentials: { apiKeys: ['plain-fixture'] } }), 'third-party');
 });
 
-function catalogHarness({ type = 'codex', authMode = 'official', entries = [entry], apiKey, apiKeys = [], saved = false, dirty = false, savedBaseURL = 'https://catalog.invalid', response = { models: [] } } = {}) {
+const providersAst = astOf('../data/config_providers.ts');
+const openCodeProvider = variable('PROVIDER_CONFIGS', providersAst).properties.find((node) => node.name?.getText(providersAst) === 'opencode');
+const channelTypes = openCodeProvider.initializer.properties.find((node) => node.name?.getText(providersAst) === 'channelTypes').initializer;
+const PROVIDER_CONFIGS = { opencode: { channelTypes: channelTypes.elements.map((node) => node.text) } };
+
+function catalogHarness({
+  type = 'codex', authMode = 'official', entries = [entry], apiKey, apiKeys = [],
+  baseURL = 'https://catalog.invalid', saved = false, savedType = type, savedBaseURL = 'https://catalog.invalid',
+  savedCredentials = { apiKey, apiKeys }, dirty = false, apiKeysDirty = false,
+  proxyType = 'environment', proxyConfig, response = { models: [] },
+} = {}) {
   const calls = [], notices = [], state = {};
-  const values = { type, baseURL: 'https://catalog.invalid', 'credentials.oauths': entries, 'credentials.apiKey': apiKey, 'credentials.apiKeys': apiKeys };
+  const values = { type, baseURL, 'credentials.oauths': entries, 'credentials.apiKey': apiKey, 'credentials.apiKeys': apiKeys };
   const deps = {
-    ...oauth, alwaysOAuthProviderKeys: oauth.ALWAYS_OAUTH_CHANNEL_TYPES,
-    form: { getValues: (key) => values[key], formState: { dirtyFields: dirty ? { credentials: { oauths: true } } : {} } },
+    ...oauth, alwaysOAuthProviderKeys: oauth.ALWAYS_OAUTH_CHANNEL_TYPES, PROVIDER_CONFIGS,
+    form: { getValues: (key) => values[key], formState: { dirtyFields: { credentials: { oauths: dirty, apiKeys: apiKeysDirty } } } },
     getModelFetchBaseURL: (_f, url) => url, selectedApiFormat: 'openai/responses', realtimeHost: undefined,
-    catalogGeneration: { current: 0 }, authMode, isEdit: saved, currentRow: saved ? { id: 'saved-channel', baseURL: savedBaseURL } : undefined,
-    keepSavedClaudeOAuth: type === 'claudecode' && saved && !dirty, proxyType: 'environment', proxyConfig: {},
+    catalogGeneration: { current: 0 }, authMode, isEdit: saved,
+    currentRow: saved ? { id: 'saved-channel', type: savedType, baseURL: savedBaseURL, credentials: savedCredentials } : undefined,
+    keepSavedClaudeOAuth: type === 'claudecode' && saved && !dirty,
+    buildFetchModelsProxy, ProxyType: { URL: 'url' }, proxyType, proxyUrl: proxyConfig?.url ?? '', proxyConfig,
     fetchModels: { mutateAsync: async (input) => { calls.push(input); return response; } },
     toast: { error: (msg) => notices.push(msg) },
+    t: translate,
   };
   for (const name of ['ModelCatalog', 'FetchedModels', 'FetchedModelPrices', 'UseFetchedModels', 'ShowFetchedModelsPanel', 'ShowSupportedModelsPanel', 'ShowApiKeysPanel', 'SelectedFetchedModels', 'FetchedModelsSearch', 'ShowNotAddedModelsOnly', 'ApplyPatternFilter']) deps[`set${name}`] = (value) => { state[name] = value; };
   const source = [fn('isClaudeCodeOAuthCredential'), fn('parseOauthToken'), fn('getFetchModelsApiKey'), `export const run = ${variable('handleFetchModels').arguments[0].getText(ast)};`].join('\n');
@@ -178,6 +193,125 @@ test('changing a named OAuth endpoint cannot borrow persisted refresh identity f
     await h.run();
     assert.equal(h.calls[0].channelID, undefined);
     assert.equal(JSON.parse(h.calls[0].apiKey).access_token, entry.credentials.accessToken);
+  }
+});
+
+const proxyURL = { type: 'url', url: 'http://proxy.invalid:8080', username: 'proxy-fixture', password: 'proxy-password-fixture' };
+
+test('Claude Code changed named account uses its own OAuth JSON and loaded proxy without saved identity', async () => {
+  const replacement = { ...entry, id: 'replacement', credentials: { ...entry.credentials, accessToken: 'replacement-access' } };
+  const h = catalogHarness({ type: 'claudecode', saved: true, dirty: true, entries: [replacement], proxyType: 'url', proxyConfig: proxyURL });
+  await h.run();
+  const [input] = h.calls;
+  assert.equal(input.channelID, undefined);
+  assert.deepEqual(JSON.parse(input.apiKey), {
+    access_token: 'replacement-access', refresh_token: entry.credentials.refreshToken, expires_at: entry.credentials.expiresAt, project_id: entry.projectId,
+  });
+  assert.deepEqual(input.proxy, proxyURL);
+});
+
+test('saved Claude Code keeps latest server proxy, while a changed named endpoint retains its form proxy mode', async () => {
+  const saved = catalogHarness({ type: 'claudecode', saved: true, proxyType: 'url', proxyConfig: proxyURL });
+  await saved.run();
+  assert.equal(saved.calls[0].channelID, 'saved-channel');
+  assert.equal(saved.calls[0].apiKey, undefined);
+  assert.equal(saved.calls[0].proxy, undefined);
+
+  for (const proxyType of ['url', 'environment', 'disabled']) {
+    const proxyConfig = proxyType === 'url' ? proxyURL : undefined;
+    const draft = catalogHarness({ type: 'claudecode', saved: true, savedBaseURL: 'https://previous.invalid', proxyType, proxyConfig });
+    await draft.run();
+    assert.equal(draft.calls[0].channelID, undefined);
+    assert.equal(JSON.parse(draft.calls[0].apiKey).access_token, entry.credentials.accessToken);
+    assert.deepEqual(draft.calls[0].proxy, proxyConfig ?? { type: proxyType });
+  }
+});
+
+test('Claude Code draft/create or duplicate keeps its explicit proxy; the existing Codex edit draft still omits it', async () => {
+  const createOrDuplicate = catalogHarness({ type: 'claudecode', proxyType: 'url', proxyConfig: proxyURL });
+  await createOrDuplicate.run();
+  assert.equal(createOrDuplicate.calls[0].channelID, undefined);
+  assert.equal(JSON.parse(createOrDuplicate.calls[0].apiKey).access_token, entry.credentials.accessToken);
+  assert.deepEqual(createOrDuplicate.calls[0].proxy, proxyURL);
+
+  const codexDraft = catalogHarness({ saved: true, dirty: true, proxyType: 'url', proxyConfig: proxyURL });
+  await codexDraft.run();
+  assert.equal(codexDraft.calls[0].channelID, undefined);
+  assert.equal(JSON.parse(codexDraft.calls[0].apiKey).access_token, entry.credentials.accessToken);
+  assert.equal(codexDraft.calls[0].proxy, undefined);
+});
+
+const openCodeSavedKeys = ['disabled-key-fixture', 'enabled-key-fixture'];
+for (const type of ['opencode', 'opencode_responses', 'opencode_anthropic']) {
+  test(`${type} saved preview delegates key selection and proxy to the server`, async () => {
+    const h = catalogHarness({ type, entries: [], saved: true, apiKeys: openCodeSavedKeys, proxyType: 'url', proxyConfig: proxyURL });
+    await h.run();
+    const [input] = h.calls;
+    assert.equal(input.channelType, type);
+    assert.equal(input.channelID, 'saved-channel');
+    assert.equal(input.apiKey, undefined);
+    assert.equal(input.proxy, undefined);
+  });
+
+  test(`${type} previews with draft credentials for create/duplicate and explicit replacement`, async () => {
+    const apiKeys = [' draft-key-fixture '];
+    for (const saved of [false, true]) {
+      const h = catalogHarness({ type, entries: [], saved, apiKeys, apiKeysDirty: saved, savedCredentials: { apiKeys: openCodeSavedKeys } });
+      await h.run();
+      assert.equal(h.calls[0].apiKey, 'draft-key-fixture');
+      assert.equal(h.calls[0].channelID, saved ? 'saved-channel' : undefined);
+    }
+  });
+
+  test(`${type} saved preview prefers an appended draft over echoed credentials at the same endpoint`, async () => {
+    for (const apiKey of [undefined, 'legacy-key-fixture']) {
+      const h = catalogHarness({
+        type, entries: [], saved: true, apiKey, apiKeys: [...openCodeSavedKeys, ' draft-key-fixture '], apiKeysDirty: true,
+        savedCredentials: { apiKey, apiKeys: openCodeSavedKeys },
+      });
+      await h.run();
+      assert.equal(h.calls[0].apiKey, 'draft-key-fixture');
+      assert.equal(h.calls[0].channelID, 'saved-channel');
+    }
+  });
+}
+
+test('a removed or reordered OpenCode key list cannot preview with only echoed credentials', async () => {
+  for (const apiKeys of [[openCodeSavedKeys[0]], [...openCodeSavedKeys].reverse()]) {
+    const h = catalogHarness({
+      type: 'opencode', entries: [], saved: true, apiKeys, apiKeysDirty: true, savedCredentials: { apiKeys: openCodeSavedKeys },
+    });
+    await h.run();
+    assert.equal(h.calls[0].apiKey, undefined);
+    assert.equal(h.calls[0].channelID, undefined);
+  }
+});
+
+test('changing OpenCode URL or protocol never promotes echoed keys to the new endpoint', async () => {
+  for (const change of [{ baseURL: 'https://draft.invalid' }, { savedType: 'opencode_anthropic' }]) {
+    const options = { type: 'opencode_responses', entries: [], saved: true, savedCredentials: { apiKeys: openCodeSavedKeys }, ...change };
+    const untouched = catalogHarness({ ...options, apiKeys: openCodeSavedKeys });
+    await untouched.run();
+    assert.equal(untouched.calls[0].apiKey, undefined);
+    const withDraftKey = catalogHarness({ ...options, apiKeys: [...openCodeSavedKeys, 'draft-key-fixture'], apiKeysDirty: true });
+    await withDraftKey.run();
+    assert.equal(withDraftKey.calls[0].apiKey, 'draft-key-fixture');
+  }
+});
+
+test('an explicitly cleared OpenCode key list does not fall back to saved credentials', async () => {
+  const h = catalogHarness({ type: 'opencode', entries: [], saved: true, apiKeysDirty: true, savedCredentials: { apiKeys: openCodeSavedKeys } });
+  await h.run();
+  assert.equal(h.calls[0].apiKey, undefined);
+  assert.equal(h.calls[0].channelID, undefined);
+});
+
+test('a keyless relay or OpenCode Go is not switched to OpenCode Console saved-key selection', async () => {
+  for (const [type, expected] of [['openai', undefined], ['opencode_go', 'go-key-fixture']]) {
+    const h = catalogHarness({ type, entries: [], saved: true, apiKeys: expected ? [expected] : [] });
+    await h.run();
+    assert.equal(h.calls[0].channelID, 'saved-channel');
+    assert.equal(h.calls[0].apiKey, expected);
   }
 });
 

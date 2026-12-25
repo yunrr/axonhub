@@ -343,13 +343,13 @@ func TestOAuthRefresh_CacheSwapStopsOldProviderAndGuardsFinalWrite(t *testing.T)
 	oldProbe := &oauthRefreshLifecycleProbe{started: make(chan struct{}), stopped: make(chan struct{})}
 	newProbe := &oauthRefreshLifecycleProbe{started: make(chan struct{}), stopped: make(chan struct{})}
 	oldChannel := &Channel{Channel: source}
-	setupAutoRefresh(oldChannel, oldProbe, oauth.AutoRefreshOptions{})
+	svc.setupAutoRefresh(oldChannel, oldProbe, oauth.AutoRefreshOptions{})
 	oldChannel.startTokenProvider()
 	admin := oauthRefreshSnapshot(source).Credentials
 	admin.OAuths = admin.OAuths[1:]
 	updated := db.Channel.UpdateOneID(source.ID).SetCredentials(admin).SaveX(ctx)
 	newChannel := &Channel{Channel: updated}
-	setupAutoRefresh(newChannel, newProbe, oauth.AutoRefreshOptions{})
+	svc.setupAutoRefresh(newChannel, newProbe, oauth.AutoRefreshOptions{})
 	svc.onEnabledChannelsSwap([]*Channel{oldChannel}, []*Channel{newChannel})
 	<-newProbe.started
 	<-oldProbe.stopped

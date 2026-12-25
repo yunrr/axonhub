@@ -4,6 +4,7 @@
 //   frontend/src/features/channels/data/oauth-entries.ts
 //   frontend/src/features/channels/hooks/use-oauth-subscriptions.ts
 //   frontend/src/features/channels/components/oauth-subscription-list.tsx
+//   frontend/src/features/channels/components/channels-fetch-models-proxy.ts
 //   frontend/src/locales/en.json
 //   frontend/src/locales/zh.json
 // 注意事项: 已保存 OAuth 目录使用渠道身份；未保存草稿只传自身凭证，不借用已存订阅刷新。
@@ -121,6 +122,7 @@ import { mergeChannelSettingsForUpdate } from '../utils/merge';
 import { isValidModelPattern, matchesModelPattern } from '../utils/pattern';
 import { ApiKeyStrategyFields, type APIKeyStrategyValue } from './channel-api-key-strategy';
 import { ChannelModelAliases } from './channel-model-preview';
+import { buildFetchModelsProxy } from './channels-fetch-models-proxy';
 import { ProxyType } from './channels-proxy-dialog';
 import { CopilotDeviceFlow } from './copilot-device-flow';
 import { ManualModelBadge } from './manual-model-badge';
@@ -770,10 +772,11 @@ export function ChannelsActionDialog({
 
   // Memoized proxy config for OAuth exchange
   const proxyConfig: ProxyConfig | undefined = useMemo(() => {
-    if (proxyType === ProxyType.URL && proxyUrl) {
+    const trimmedProxyUrl = proxyUrl.trim();
+    if (proxyType === ProxyType.URL && trimmedProxyUrl) {
       return {
         type: proxyType,
-        url: proxyUrl,
+        url: trimmedProxyUrl,
         ...(proxyUsername && { username: proxyUsername }),
         ...(proxyPassword && { password: proxyPassword }),
       };
@@ -2127,7 +2130,8 @@ export function ChannelsActionDialog({
     const oauthEntries = form.getValues('credentials.oauths');
     const useNamedOAuth = !!oauthEntries?.length && (authMode !== 'third-party' || alwaysOAuthProviderKeys.includes(channelType || ''));
     const oauthApiKey = useNamedOAuth ? oauthEntryCredentialJSON(oauthEntries[0]) : form.getValues('credentials.apiKey');
-    const sameSavedNamedOAuth = isEdit && useNamedOAuth && baseURL === currentRow?.baseURL && !form.formState.dirtyFields.credentials?.oauths && !form.formState.dirtyFields.credentials?.apiKey;
+    const dirtyCredentials = form.formState.dirtyFields.credentials;
+    const sameSavedNamedOAuth = isEdit && useNamedOAuth && baseURL === currentRow?.baseURL && !dirtyCredentials?.oauths && !dirtyCredentials?.apiKey;
     const vertexApiKeys = channelType === 'gemini_vertex' ? form.getValues('credentials.vertexApiKeys') : undefined;
     const selectedVertexCredential = vertexApiKeys?.find(
       (credential) => credential.apiKey.trim().length > 0 && credential.projectID.trim().length > 0 && credential.region.trim().length > 0
@@ -2137,35 +2141,54 @@ export function ChannelsActionDialog({
       return;
     }
 
+    if (!isEdit && proxyType === ProxyType.URL && !proxyUrl.trim()) {
+      toast.error(t('channels.dialogs.proxy.fields.url.required'));
+      return;
+    }
+
     const generation = ++catalogGeneration.current;
     try {
-      // For OAuth-based providers (like Copilot), prefer oauthApiKey first
-      let firstApiKey = '';
-      if (channelType === 'gemini_vertex') {
-        firstApiKey = selectedVertexCredential?.apiKey.trim() || '';
-      } else {
-        firstApiKey = getFetchModelsApiKey({
-          type: channelType,
-          authMode,
-          oauthApiKey,
-          apiKeys,
-        });
+      const openCodeEdit = isEdit && currentRow && PROVIDER_CONFIGS.opencode.channelTypes.includes(channelType);
+      const sameOpenCodeEndpoint = openCodeEdit && currentRow.type === channelType && currentRow.baseURL === baseURL;
+      const useSavedOpenCodeKey = sameOpenCodeEndpoint && !dirtyCredentials?.apiKeys && !dirtyCredentials?.apiKey && !dirtyCredentials?.oauths;
+      const useDraftOpenCodeKey = openCodeEdit && !useSavedOpenCodeKey;
+      let draftApiKeys = apiKeys;
+      if (useDraftOpenCodeKey) {
+        // Echoed keys are not draft credentials, even when a new key is appended
+        // at the same endpoint. Saved keys are only selected by the server.
+        const savedCredentials = currentRow.credentials;
+        const savedKeys = new Set([savedCredentials?.apiKey, ...(savedCredentials?.apiKeys ?? [])].map((key) => key?.trim()));
+        draftApiKeys = dirtyCredentials?.apiKeys ? apiKeys?.filter((key) => !savedKeys.has(key.trim())) : undefined;
       }
+      const firstApiKey = channelType === 'gemini_vertex'
+        ? selectedVertexCredential?.apiKey.trim() || ''
+        : getFetchModelsApiKey({
+            type: channelType,
+            authMode,
+            oauthApiKey: useDraftOpenCodeKey ? undefined : oauthApiKey,
+            apiKeys: draftApiKeys,
+          });
 
       const claudeOAuth = channelType === 'claudecode' && authMode === 'official';
       const sameSavedClaudeOAuth = claudeOAuth && keepSavedClaudeOAuth && baseURL === currentRow?.baseURL;
-      // A blank draft in official mode must not borrow the stored third-party key.
-      const includeChannelID = isEdit && (!useNamedOAuth || sameSavedNamedOAuth) && (!claudeOAuth || sameSavedClaudeOAuth || !!firstApiKey);
+      // An empty credential draft must not fall back to the stored key.
+      const includeChannelID =
+        isEdit &&
+        (!useNamedOAuth || sameSavedNamedOAuth) &&
+        (!claudeOAuth || sameSavedClaudeOAuth || !!firstApiKey) &&
+        (!sameOpenCodeEndpoint || useSavedOpenCodeKey || !!firstApiKey);
+      const channelID = includeChannelID ? currentRow?.id : undefined;
+      // A named Claude OAuth draft owns its credential and proxy, but not the
+      // saved channel identity that would permit refreshing the stored account.
+      const useFormProxy = !isEdit || (claudeOAuth && useNamedOAuth && !channelID);
       const result = await fetchModels.mutateAsync({
         channelType,
         baseURL,
-        apiKey: sameSavedNamedOAuth || sameSavedClaudeOAuth ? undefined : firstApiKey || undefined,
-        proxy: claudeOAuth
-          ? { type: proxyType, ...proxyConfig, disableConnectionReuse: currentRow?.settings?.proxy?.disableConnectionReuse ?? undefined }
-          : undefined,
+        apiKey: sameSavedNamedOAuth || sameSavedClaudeOAuth || useSavedOpenCodeKey ? undefined : firstApiKey || undefined,
+        proxy: buildFetchModelsProxy({ useFormProxy, proxyType, proxyConfig }),
         projectID: selectedVertexCredential?.projectID.trim() || undefined,
         region: selectedVertexCredential?.region.trim() || undefined,
-        channelID: includeChannelID ? currentRow?.id : undefined,
+        channelID,
       });
 
       if (generation !== catalogGeneration.current) return;
@@ -2208,7 +2231,7 @@ export function ChannelsActionDialog({
     } catch (_error) {
       // Error is already handled by the mutation
     }
-  }, [fetchModels, form, isEdit, currentRow, authMode, selectedApiFormat, realtimeHost, keepSavedClaudeOAuth, proxyConfig, proxyType]);
+  }, [fetchModels, form, isEdit, currentRow, authMode, selectedApiFormat, realtimeHost, keepSavedClaudeOAuth, proxyConfig, proxyType, proxyUrl]);
 
   const handleSyncNow = useCallback(async () => {
     if (!currentRow) return [];

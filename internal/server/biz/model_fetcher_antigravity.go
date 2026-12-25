@@ -8,7 +8,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
+	"github.com/looplj/axonhub/internal/scopes"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/oauth"
 	"github.com/looplj/axonhub/llm/transformer/antigravity"
@@ -17,45 +19,35 @@ import (
 // fetchAntigravityModels queries the account catalog rather than a static model list.
 // Like Codex discovery, it reuses saved credentials, proxy settings and token persistence.
 func (f *ModelFetcher) fetchAntigravityModels(ctx context.Context, input FetchModelsInput) ([]ModelIdentify, error) {
-	httpClient := f.httpClient
-	var ch *ent.Channel
-	var credentials *oauth.OAuthCredentials
-	var onRefreshed func(context.Context, *oauth.OAuthCredentials) error
+	proxy := input.Proxy
+	var trustedChannel *ent.Channel
+	usesStoredMaterial := false
 	raw := ""
 	if input.APIKey != nil {
 		raw = strings.TrimSpace(*input.APIKey)
 	}
 	if input.ChannelID != nil {
-		var err error
-		ch, err = f.channelService.entFromContext(ctx).Channel.Get(ctx, *input.ChannelID)
+		ch, err := f.channelService.entFromContext(ctx).Channel.Get(ctx, *input.ChannelID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get Antigravity channel: %w", err)
 		}
-		if ch.Settings != nil && ch.Settings.Proxy != nil {
-			httpClient = httpClient.WithProxy(ch.Settings.Proxy)
+		if proxy == nil && ch.Settings != nil {
+			proxy = ch.Settings.Proxy
+		}
+		if fetchModelsInputMatchesChannel(input, ch) {
+			trustedChannel = ch
 		}
 		if raw == "" {
-			if !fetchModelsInputMatchesChannel(input, ch) {
+			if trustedChannel == nil {
 				return nil, fmt.Errorf("credentials are required when channel type or base URL is changed")
 			}
-			raw = ch.Credentials.APIKey
-		}
-		// Edited credentials must not refresh or overwrite the saved account.
-		if raw == ch.Credentials.APIKey && fetchModelsInputMatchesChannel(input, ch) {
-			refreshToken, _, _ := strings.Cut(strings.TrimSpace(raw), "|")
-			saved := ch.Credentials.OAuth
-			// Create/update/restore may retain OAuth data from a different account.
-			// Only reuse and persist a verified pair; otherwise resolve the APIKey
-			// independently without writing the saved account's credentials.
-			// Without a legacy APIKey, saved OAuth is the channel's sole identity.
-			if saved == nil || (saved.AccessToken == "" && saved.RefreshToken == "") ||
-				(refreshToken != "" && saved.RefreshToken == refreshToken) || ch.Credentials.APIKey == "" {
-				credentials = saved
-				onRefreshed = f.channelService.onTokenRefreshed(ch)
-			}
+			raw = trustedChannel.Credentials.APIKey
+			usesStoredMaterial = raw != ""
 		}
 	}
 
+	var credentials *oauth.OAuthCredentials
+	persistRefresh := false
 	projectID := ""
 	if strings.HasPrefix(strings.TrimSpace(raw), "{") {
 		parsed, err := oauth.ParseCredentialsJSON(raw)
@@ -70,15 +62,23 @@ func (f *ModelFetcher) fetchAntigravityModels(ctx context.Context, input FetchMo
 			return nil, fmt.Errorf("failed to parse Antigravity project: %w", err)
 		}
 		projectID = project.ProjectID
-		// Legacy Antigravity persistence requires refreshToken|projectID.
-		onRefreshed = nil
 	} else {
-		parts := strings.SplitN(strings.TrimSpace(raw), "|", 2)
-		if len(parts) == 2 {
-			projectID = parts[1]
+		refreshToken, project, _ := strings.Cut(strings.TrimSpace(raw), "|")
+		projectID = project
+		if trustedChannel != nil && raw == trustedChannel.Credentials.APIKey {
+			saved := trustedChannel.Credentials.OAuth
+			// Create/update/restore may retain OAuth data from a different account.
+			// Without a legacy APIKey, saved OAuth is the channel's sole identity.
+			if saved == nil || (saved.AccessToken == "" && saved.RefreshToken == "") ||
+				(refreshToken != "" && saved.RefreshToken == refreshToken) || trustedChannel.Credentials.APIKey == "" {
+				credentials = saved
+				usesStoredMaterial = usesStoredMaterial || saved != nil
+				// Only a matching legacy refreshToken|projectID can write back.
+				persistRefresh = projectID != ""
+			}
 		}
 		if credentials == nil {
-			credentials = &oauth.OAuthCredentials{RefreshToken: parts[0]}
+			credentials = &oauth.OAuthCredentials{RefreshToken: refreshToken}
 		}
 	}
 	credentialsCopy := *credentials
@@ -88,8 +88,18 @@ func (f *ModelFetcher) fetchAntigravityModels(ctx context.Context, input FetchMo
 	if credentialsCopy.AccessToken == "" && credentialsCopy.RefreshToken == "" {
 		return nil, fmt.Errorf("Antigravity OAuth credentials are required to fetch models")
 	}
-	if projectID == "" {
-		onRefreshed = nil
+	if input.Proxy != nil && (usesStoredMaterial || persistRefresh) {
+		if err := authz.RequireSystemUserScope(ctx, scopes.ScopeWriteChannels); err != nil {
+			return nil, err
+		}
+	}
+	var onRefreshed func(context.Context, *oauth.OAuthCredentials) error
+	if persistRefresh {
+		onRefreshed = f.channelService.onTokenRefreshed(trustedChannel)
+	}
+	httpClient := f.httpClient
+	if proxy != nil {
+		httpClient = httpClient.WithProxy(proxy)
 	}
 	if credentialsCopy.ClientID == "" {
 		credentialsCopy.ClientID = antigravity.ClientID

@@ -594,6 +594,89 @@ func endpointSyncTestPrice(prompt string) objects.ModelPrice {
 	}}}
 }
 
+func TestOpenCodeConsoleModelDiscoveryUsesEnabledKeys(t *testing.T) {
+	svc, db := setupTestChannelService(t)
+	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(svc.Stop)
+	ctx := authz.WithTestBypass(ent.NewContext(t.Context(), db))
+	const catalog = `{"data":[
+		{"id":"chat-model","api":{"chat-completions":{}}},
+		{"id":"response-model","api":{"responses":{}}},
+		{"id":"message-model","api":{"messages":{}}}
+	]}`
+	const (
+		disabledKey = "fixture-disabled"
+		enabledKey  = "fixture-enabled"
+		draftKey    = "fixture-draft"
+	)
+	for _, tc := range []struct {
+		typ           channel.Type
+		path, modelID string
+		legacy        string
+	}{
+		{channel.TypeOpencode, "/inference/openai/v1", "chat-model", ""},
+		{channel.TypeOpencodeResponses, "/inference/openai/v1", "response-model", disabledKey},
+		{channel.TypeOpencodeAnthropic, "/inference/anthropic", "message-model", ""},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			var authorizations []string
+			svc.httpClient = httpclient.NewHttpClientWithClient(&http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				assert.Equal(t, http.MethodGet, req.Method)
+				assert.Equal(t, "/inference/v1/models", req.URL.Path)
+				authorizations = append(authorizations, req.Header.Get("Authorization"))
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(catalog))}, nil
+			})})
+			ch := db.Channel.Create().SetName(tc.typ.String()).SetType(tc.typ).
+				SetBaseURL("https://models.example.test" + tc.path).
+				SetCredentials(objects.ChannelCredentials{APIKey: tc.legacy, APIKeys: []string{disabledKey, disabledKey, enabledKey}}).
+				SetDisabledAPIKeys([]objects.DisabledAPIKey{{Key: disabledKey}}).
+				SetSupportedModels([]string{"previous"}).SetDefaultTestModel("previous").SaveX(ctx)
+			fetcher := NewModelFetcher(svc.httpClient, svc)
+			input := FetchModelsInput{ChannelID: &ch.ID, ChannelType: ch.Type.String(), BaseURL: ch.BaseURL}
+
+			t.Run("saved preview and sync", func(t *testing.T) {
+				result, err := fetcher.FetchModels(ctx, input)
+				require.NoError(t, err)
+				require.Nil(t, result.Error)
+				require.Equal(t, []ModelIdentify{{ID: tc.modelID}}, result.Models)
+
+				syncResult, err := svc.SyncChannelModels(ctx, ch.ID, nil)
+				require.NoError(t, err)
+				require.Equal(t, []string{tc.modelID}, syncResult.Channel.SupportedModels)
+				require.Equal(t, 2, len(authorizations))
+				assert.True(t, authorizations[0] == "Bearer "+enabledKey, "saved preview must select an enabled key")
+				assert.True(t, authorizations[1] == "Bearer "+enabledKey, "sync must select an enabled key")
+			})
+
+			db.Channel.UpdateOneID(ch.ID).SetDisabledAPIKeys([]objects.DisabledAPIKey{{Key: disabledKey}, {Key: enabledKey}}).SaveX(ctx)
+			t.Run("all disabled", func(t *testing.T) {
+				sentBefore := len(authorizations)
+				result, err := fetcher.FetchModels(ctx, input)
+				require.NoError(t, err)
+				if assert.NotNil(t, result.Error) {
+					assert.Contains(t, *result.Error, "API key is required")
+				}
+				_, err = svc.SyncChannelModels(ctx, ch.ID, nil)
+				assert.ErrorContains(t, err, "API key is required")
+				assert.Equal(t, sentBefore, len(authorizations), "all-disabled channels must not send a discovery request")
+				assert.Equal(t, []string{tc.modelID}, db.Channel.GetX(ctx, ch.ID).SupportedModels)
+			})
+
+			t.Run("explicit draft", func(t *testing.T) {
+				sentBefore := len(authorizations)
+				draft := input
+				draft.APIKey = lo.ToPtr(draftKey)
+				result, err := fetcher.FetchModels(ctx, draft)
+				require.NoError(t, err)
+				require.Nil(t, result.Error)
+				require.Equal(t, []ModelIdentify{{ID: tc.modelID}}, result.Models)
+				require.Equal(t, sentBefore+1, len(authorizations))
+				assert.True(t, authorizations[sentBefore] == "Bearer "+draftKey, "explicit draft key must remain usable")
+			})
+		})
+	}
+}
+
 func TestChannelService_ClineModelSyncPreservesModelsOnDiscoveryFallback(t *testing.T) {
 	svc, client := setupTestChannelService(t)
 	defer client.Close()

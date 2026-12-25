@@ -3,6 +3,7 @@ package biz
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -418,6 +419,36 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			channelType: channel.TypeOpencodeGoAnthropic,
 			baseURL:     "https://opencode.ai/zen/go",
 			expectedURL: "https://opencode.ai/zen/go/v1/models",
+		},
+		{
+			name:        "Opencode Console chat",
+			channelType: channel.TypeOpencode,
+			baseURL:     "https://opencode.ai/inference/openai/v1",
+			expectedURL: "https://opencode.ai/inference/v1/models",
+		},
+		{
+			name:        "Opencode Console responses",
+			channelType: channel.TypeOpencodeResponses,
+			baseURL:     "https://opencode.ai/inference/openai/v1",
+			expectedURL: "https://opencode.ai/inference/v1/models",
+		},
+		{
+			name:        "Opencode Console anthropic",
+			channelType: channel.TypeOpencodeAnthropic,
+			baseURL:     "https://opencode.ai/inference/anthropic",
+			expectedURL: "https://opencode.ai/inference/v1/models",
+		},
+		{
+			name:        "Opencode Console anthropic with /v1 suffix",
+			channelType: channel.TypeOpencodeAnthropic,
+			baseURL:     "https://opencode.ai/inference/anthropic/v1",
+			expectedURL: "https://opencode.ai/inference/v1/models",
+		},
+		{
+			name:        "Opencode Console with raw URL marker",
+			channelType: channel.TypeOpencode,
+			baseURL:     "https://opencode.ai/inference/openai/v1#",
+			expectedURL: "https://opencode.ai/inference/openai/v1/models",
 		},
 		{
 			name:        "Gemini with /v1 suffix",
@@ -885,9 +916,14 @@ func TestFetchModelsWithSavedOpenAIRealtimeEndpoint(t *testing.T) {
 				SetCredentials(objects.ChannelCredentials{APIKey: "stored-test-key"}).
 				SetSupportedModels([]string{"test-model"}).
 				SetDefaultTestModel("test-model").
-				SetSettings(&objects.ChannelSettings{Realtime: &objects.ChannelRealtimeConfig{
-					Enabled: true, Protocol: "openai/realtime-ws", BaseURL: tc.saved, Path: "/v1/realtime",
-				}}).
+				SetSettings(&objects.ChannelSettings{
+					Realtime: &objects.ChannelRealtimeConfig{
+						Enabled: true, Protocol: "openai/realtime-ws", BaseURL: tc.saved, Path: "/v1/realtime",
+					},
+					HeaderOverrideOperations: []objects.OverrideOperation{
+						{Op: objects.OverrideOpSet, Path: "X-Model-Route", Value: "stored-preview"},
+					},
+				}).
 				Save(ctx)
 			require.NoError(t, err)
 
@@ -900,20 +936,28 @@ func TestFetchModelsWithSavedOpenAIRealtimeEndpoint(t *testing.T) {
 				}, nil
 			})}
 			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(client), &ChannelService{AbstractService: &AbstractService{db: db}})
-			result, err := fetcher.FetchModels(ctx, FetchModelsInput{
-				ChannelType: ch.Type.String(), BaseURL: tc.requested, ChannelID: &ch.ID,
-			})
+			input := FetchModelsInput{ChannelType: ch.Type.String(), BaseURL: tc.requested, ChannelID: &ch.ID}
+			result, err := fetcher.FetchModels(ctx, input)
 			require.NoError(t, err)
 			if !tc.allowed {
 				require.Empty(t, requests)
 				require.NotNil(t, result.Error)
 				require.Contains(t, *result.Error, "cannot reuse the stored API key")
+
+				input.APIKey = lo.ToPtr("draft-test-key")
+				result, err = fetcher.FetchModels(ctx, input)
+				require.NoError(t, err)
+				require.Nil(t, result.Error)
+				require.Len(t, requests, 1)
+				require.Equal(t, "Bearer draft-test-key", requests[0].Header.Get("Authorization"))
+				require.Empty(t, requests[0].Header.Get("X-Model-Route"))
 				return
 			}
 			require.Nil(t, result.Error)
 			require.Len(t, requests, 1)
 			require.Equal(t, tc.requested+"/v1/models", requests[0].URL.String())
 			require.Equal(t, "Bearer stored-test-key", requests[0].Header.Get("Authorization"))
+			require.Equal(t, "stored-preview", requests[0].Header.Get("X-Model-Route"))
 			require.Equal(t, []ModelIdentify{{ID: "test-model"}}, result.Models)
 		})
 	}
@@ -1524,12 +1568,82 @@ func TestFetchModelsCommandCodeRejectsHTTP(t *testing.T) {
 	require.Zero(t, calls.Load())
 }
 
+func TestFetchModelsOpenCodeConsoleFiltersModelsByProtocol(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/inference/v1/models" {
+			t.Errorf("expected /inference/v1/models, got %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("expected Authorization: Bearer test-key, got %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("X-Api-Key") != "" {
+			t.Errorf("opencode must not send X-Api-Key, got %q", r.Header.Get("X-Api-Key"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[
+			{"id":"deepseek-v4.1-flash","api":{"chat-completions":{}},"cost":{"text":{"input":{"price":"0.5"},"output":{"price":"1"}}}},
+			{"id":"gpt-6-luna","api":{"responses":{}}},
+			{"id":"bge-m3","api":{"embeddings":{}}},
+			{"id":"claude-haiku-5-5","api":{"messages":{}}},
+			{"id":"gemini-3.5-flash","api":{"generate-content":{}}},
+			{"id":"big-pickle"}
+		]}`))
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		channelType channel.Type
+		baseURL     string
+		expectedIDs []string
+	}{
+		{
+			channelType: channel.TypeOpencode,
+			baseURL:     server.URL + "/inference/openai/v1",
+			expectedIDs: []string{"deepseek-v4.1-flash", "bge-m3", "big-pickle"},
+		},
+		{
+			channelType: channel.TypeOpencodeResponses,
+			baseURL:     server.URL + "/inference/openai/v1",
+			expectedIDs: []string{"gpt-6-luna", "big-pickle"},
+		},
+		{
+			channelType: channel.TypeOpencodeAnthropic,
+			baseURL:     server.URL + "/inference/anthropic",
+			expectedIDs: []string{"claude-haiku-5-5", "big-pickle"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.channelType.String(), func(t *testing.T) {
+			calls.Store(0)
+			key := "test-key"
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(server.Client()), nil)
+			result, err := fetcher.FetchModels(context.Background(), FetchModelsInput{
+				ChannelType: tt.channelType.String(),
+				BaseURL:     tt.baseURL,
+				APIKey:      &key,
+			})
+			require.NoError(t, err)
+			require.Nil(t, result.Error)
+			require.Equal(t, int32(1), calls.Load())
+
+			gotIDs := make([]string, len(result.Models))
+			for i, model := range result.Models {
+				gotIDs[i] = model.ID
+			}
+			require.Equal(t, tt.expectedIDs, gotIDs)
+		})
+	}
+}
+
 func TestFetchModelsAppliesHeaderOverrideOperationsFromSettings(t *testing.T) {
-	var gotAPIKey, gotAuth string
+	var observed atomic.Pointer[http.Header]
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAPIKey = r.Header.Get("X-Api-Key")
-		gotAuth = r.Header.Get("Authorization")
+		headers := r.Header.Clone()
+		observed.Store(&headers)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"override-model"}]}`))
 	}))
@@ -1570,10 +1684,33 @@ func TestFetchModelsAppliesHeaderOverrideOperationsFromSettings(t *testing.T) {
 	require.Len(t, result.Models, 1)
 	require.Equal(t, "override-model", result.Models[0].ID)
 
-	assert.Equal(t, "override-secret", gotAPIKey,
+	headers := observed.Load()
+	require.NotNil(t, headers)
+	assert.Equal(t, "override-secret", headers.Get("X-Api-Key"),
 		"the channel's header override must be applied to the /models probe request")
-	assert.Empty(t, gotAuth,
+	assert.Empty(t, headers.Get("Authorization"),
 		"a delete override must remove the standard Authorization header from the probe")
+
+	for _, tc := range []struct {
+		name, baseURL string
+		typ           channel.Type
+	}{
+		{"changed base URL", server.URL + "/alternate/v1", ch.Type},
+		{"changed type", server.URL, channel.TypeBailian},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+				ChannelType: tc.typ.String(), BaseURL: tc.baseURL, ChannelID: &ch.ID, APIKey: lo.ToPtr("draft-test-key"),
+			})
+			require.NoError(t, err)
+			require.Nil(t, result.Error)
+			require.Equal(t, []ModelIdentify{{ID: "override-model"}}, result.Models)
+			headers := observed.Load()
+			require.NotNil(t, headers)
+			require.Empty(t, headers.Get("X-Api-Key"))
+			require.Equal(t, "Bearer draft-test-key", headers.Get("Authorization"))
+		})
+	}
 }
 
 func TestFetchModelsAppliesLegacyOverrideHeaders(t *testing.T) {
@@ -1620,4 +1757,257 @@ func TestFetchModelsAppliesLegacyOverrideHeaders(t *testing.T) {
 
 	assert.Equal(t, "legacy-secret", gotAPIKey,
 		"the deprecated OverrideHeaders list must still be applied to the probe request")
+}
+
+func TestFetchModelsDraftUsesInputProxy(t *testing.T) {
+	var proxyCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalls.Add(1)
+		assert.Equal(t, "http://upstream.example.test/v1/models", r.URL.String())
+		assert.Equal(t, "Bearer input-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"draft-proxied-model"}]}`))
+	}))
+	defer proxy.Close()
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithProxy(&httpclient.ProxyConfig{Type: httpclient.ProxyTypeDisabled}),
+		nil,
+	)
+	inputKey := "input-key"
+	result, err := fetcher.FetchModels(context.Background(), FetchModelsInput{
+		ChannelType: channel.TypeOpenai.String(),
+		BaseURL:     "http://upstream.example.test/v1",
+		APIKey:      &inputKey,
+		Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  proxy.URL,
+		},
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	require.Equal(t, []ModelIdentify{{ID: "draft-proxied-model"}}, result.Models)
+	assert.Equal(t, int32(1), proxyCalls.Load())
+}
+
+func TestFetchModelsInputProxyOverridesStoredChannelProxy(t *testing.T) {
+	var storedProxyCalls, inputProxyCalls atomic.Int32
+	storedProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		storedProxyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stored-proxy-model"}]}`))
+	}))
+	defer storedProxy.Close()
+	inputProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inputProxyCalls.Add(1)
+		assert.Equal(t, "http://upstream.example.test/v1/models", r.URL.String())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"input-proxy-model"}]}`))
+	}))
+	defer inputProxy.Close()
+
+	client := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_input_proxy_override?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithSystemBypass(context.Background(), "test")
+	ch, err := client.Channel.Create().
+		SetName("stored-proxy").
+		SetType(channel.TypeOpenai).
+		SetBaseURL("http://upstream.example.test/v1").
+		SetCredentials(objects.ChannelCredentials{APIKey: "stored-key"}).
+		SetSupportedModels([]string{"stored-model"}).
+		SetDefaultTestModel("stored-model").
+		SetSettings(&objects.ChannelSettings{Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  storedProxy.URL,
+		}}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithProxy(&httpclient.ProxyConfig{Type: httpclient.ProxyTypeDisabled}),
+		&ChannelService{AbstractService: &AbstractService{db: client}},
+	)
+	result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+		ChannelType: channel.TypeOpenai.String(),
+		BaseURL:     ch.BaseURL,
+		ChannelID:   &ch.ID,
+		Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  inputProxy.URL,
+		},
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	require.Equal(t, []ModelIdentify{{ID: "input-proxy-model"}}, result.Models)
+	assert.Equal(t, int32(1), inputProxyCalls.Load())
+	assert.Zero(t, storedProxyCalls.Load())
+}
+
+func TestFetchModelsInputDisabledProxyOverridesStoredProxy(t *testing.T) {
+	var storedProxyCalls, targetCalls atomic.Int32
+	storedProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		storedProxyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stored-proxy-model"}]}`))
+	}))
+	defer storedProxy.Close()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"direct-model"}]}`))
+	}))
+	defer target.Close()
+
+	client := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_disabled_proxy_override?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithSystemBypass(context.Background(), "test")
+	ch, err := client.Channel.Create().
+		SetName("stored-proxy").
+		SetType(channel.TypeOpenai).
+		SetBaseURL(target.URL + "/v1").
+		SetCredentials(objects.ChannelCredentials{APIKey: "stored-key"}).
+		SetSupportedModels([]string{"stored-model"}).
+		SetDefaultTestModel("stored-model").
+		SetSettings(&objects.ChannelSettings{Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  storedProxy.URL,
+		}}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithProxy(&httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  storedProxy.URL,
+		}),
+		&ChannelService{AbstractService: &AbstractService{db: client}},
+	)
+	result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+		ChannelType: channel.TypeOpenai.String(),
+		BaseURL:     ch.BaseURL,
+		ChannelID:   &ch.ID,
+		Proxy:       &httpclient.ProxyConfig{Type: httpclient.ProxyTypeDisabled},
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	require.Equal(t, []ModelIdentify{{ID: "direct-model"}}, result.Models)
+	assert.Equal(t, int32(1), targetCalls.Load())
+	assert.Zero(t, storedProxyCalls.Load())
+}
+
+func TestFetchModelsClineDraftUsesInputProxy(t *testing.T) {
+	const catalogURL = "http://127.0.0.1:1/api/v1/ai/cline/recommended-models"
+
+	var proxyCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalls.Add(1)
+		assert.Equal(t, catalogURL, r.URL.String())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"recommended": [{"id":"cline-draft-proxied-model"}],
+			"clinePass": [{"id":"cline-pass/draft-proxied-model"}]
+		}`))
+	}))
+	defer proxy.Close()
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithProxy(&httpclient.ProxyConfig{Type: httpclient.ProxyTypeDisabled}),
+		nil,
+	)
+	fetcher.clineRecommendedModelsURL = catalogURL
+	result, err := fetcher.FetchModels(context.Background(), FetchModelsInput{
+		ChannelType: channel.TypeCline.String(),
+		BaseURL:     "https://api.cline.bot/api/v1",
+		Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  proxy.URL,
+		},
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	assert.False(t, result.Fallback)
+	assert.Equal(t, []ModelIdentify{
+		{ID: "cline-draft-proxied-model"},
+		{ID: "cline-pass/draft-proxied-model"},
+	}, result.Models)
+	assert.Equal(t, int32(1), proxyCalls.Load())
+}
+
+func TestFetchModelsAntigravityDraftUsesInputProxy(t *testing.T) {
+	const refreshedAccess = "proxied-access"
+
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			_, _ = w.Write([]byte(`{"access_token":"` + refreshedAccess + `","expires_in":3600,"token_type":"Bearer"}`))
+		case "/v1internal:fetchAvailableModels":
+			assert.Equal(t, "Bearer "+refreshedAccess, r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"models":{"antigravity-proxied-model":{}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tlsTarget.Close()
+
+	targetAddr := tlsTarget.Listener.Addr().String()
+	var connectCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connectCalls.Add(1)
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		upstream, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			_ = upstream.Close()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		clientConn, _, err := hijacker.Hijack()
+		if err != nil {
+			_ = upstream.Close()
+			return
+		}
+		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			defer upstream.Close()
+			defer clientConn.Close()
+			_, _ = io.Copy(upstream, clientConn)
+		}()
+		go func() {
+			defer clientConn.Close()
+			defer upstream.Close()
+			_, _ = io.Copy(clientConn, upstream)
+		}()
+	}))
+	defer proxy.Close()
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithProxy(
+			&httpclient.ProxyConfig{Type: httpclient.ProxyTypeDisabled},
+			httpclient.WithInsecureSkipVerify(true),
+		),
+		nil,
+	)
+	key := "draft-refresh|draft-project"
+	result, err := fetcher.FetchModels(context.Background(), FetchModelsInput{
+		ChannelType: channel.TypeAntigravity.String(),
+		APIKey:      &key,
+		Proxy: &httpclient.ProxyConfig{
+			Type: httpclient.ProxyTypeURL,
+			URL:  proxy.URL,
+		},
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	assert.Equal(t, []ModelIdentify{{ID: "antigravity-proxied-model"}}, result.Models)
+	assert.GreaterOrEqual(t, connectCalls.Load(), int32(1))
 }

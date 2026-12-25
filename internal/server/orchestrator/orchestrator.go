@@ -75,7 +75,7 @@ func NewChatCompletionOrchestrator(
 	roundRobinLoadBalancer := NewLoadBalancer(channelService, channelService,
 		NewRoundRobinStrategy(),
 		rateLimitStrategy,
-	).WithoutWeightTieBreaker().WithRoundRobinHealthFilter(roundRobinHealthFilter)
+	).WithoutWeightTieBreaker().WithRoundRobinHealthFilter(roundRobinHealthFilter).WithSharedRoundRobinCursor(channelLimiterManager.RoundRobinCursorStore())
 
 	// The default selector owns the model library lookup; tests may construct the
 	// orchestrator without a selector, in which case model-card checks are skipped.

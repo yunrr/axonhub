@@ -292,13 +292,14 @@ func TestModelFetcher_CodexStoredCredentialReplacement(t *testing.T) {
 			calls := 0
 			client := httpclient.NewHttpClientWithClient(&http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
-				require.Equal(t, "preserved", req.Header.Get("X-Catalog-Test"))
 				body := `{"models":[{"slug":"new-model","visibility":"list"}]}`
 				if mode == "replace-api-key" {
+					require.NotContains(t, req.Header, "X-Catalog-Test")
 					require.Equal(t, "https://relay.example/v1/models", req.URL.Scheme+"://"+req.URL.Host+req.URL.Path)
 					require.NotEmpty(t, req.URL.Query().Get("client_version"))
 					require.Equal(t, "Bearer replacement-key", req.Header.Get("Authorization"))
 				} else {
+					require.Equal(t, "preserved", req.Header.Get("X-Catalog-Test"))
 					require.Equal(t, "Bearer replacement-token", req.Header.Get("Authorization"))
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
