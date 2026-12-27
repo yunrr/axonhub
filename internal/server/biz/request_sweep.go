@@ -12,9 +12,7 @@ package biz
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"time"
 
 	"go.uber.org/fx"
 
@@ -27,7 +25,6 @@ import (
 const (
 	RequestRecoveryConservative            = "conservative"
 	RequestRecoverySingleInstanceImmediate = "single_instance_immediate"
-	maxProcessingDuration                  = time.Hour
 )
 
 // RequestRecoveryConfig is a startup-only policy. Immediate mode is an explicit
@@ -63,34 +60,8 @@ func (s *RequestService) RecoverRequestsOnStartup(ctx context.Context, cfg Reque
 		if cfg.Mode == RequestRecoverySingleInstanceImmediate {
 			return s.RunInTransaction(ctx, s.recoverInterruptedRequestsInTx)
 		}
-		return s.recoverAgedProcessing(ctx)
+		return s.ClearStaleProcessingOnStartup(ctx)
 	})
-}
-
-// recoverAgedProcessing keeps the upstream one-hour threshold and independent
-// updates: both tables are attempted, and all failures reach the lifecycle caller.
-func (s *RequestService) recoverAgedProcessing(ctx context.Context) error {
-	cutoff := time.Now().UTC().Add(-maxProcessingDuration)
-	requests, requestErr := s.entFromContext(ctx).Request.Update().
-		Where(request.StatusEQ(request.StatusProcessing), request.CreatedAtLT(cutoff)).
-		SetStatus(request.StatusCanceled).Save(ctx)
-	executions, executionErr := s.entFromContext(ctx).RequestExecution.Update().
-		Where(requestexecution.StatusEQ(requestexecution.StatusProcessing), requestexecution.CreatedAtLT(cutoff)).
-		SetStatus(requestexecution.StatusCanceled).Save(ctx)
-	var errs []error
-	if requestErr != nil {
-		errs = append(errs, fmt.Errorf("failed to cancel stale requests: %w", requestErr))
-	}
-	if executionErr != nil {
-		errs = append(errs, fmt.Errorf("failed to cancel stale executions: %w", executionErr))
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("startup request recovery failed: %w", errors.Join(errs...))
-	}
-	if requests > 0 || executions > 0 {
-		log.Info(ctx, "canceled stale processing records", log.Int("requests", requests), log.Int("executions", executions), log.Duration("maxAge", maxProcessingDuration))
-	}
-	return nil
 }
 
 // recoverInterruptedRequestsInTx terminates all previous-process in-flight rows.
