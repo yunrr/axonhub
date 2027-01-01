@@ -32,6 +32,7 @@ const PROVIDER_QUOTA_STATUSES_QUERY = `
           name
           type
           orderingWeight
+          routingPaused
           settings {
             quotaRoutingMode
           }
@@ -77,6 +78,18 @@ export async function resetChannelQuotaNow(
     subscriptionID: target.subscriptionID ?? null,
     resetID: target.resetID ?? null,
   });
+}
+
+const SET_CHANNEL_MANUALLY_REMOVED_MUTATION = `
+  mutation SetChannelManuallyRemoved($id: ID!, $removed: Boolean!) {
+    setChannelManuallyRemoved(id: $id, removed: $removed) {
+      id
+    }
+  }
+`;
+
+export async function setChannelManuallyRemoved(channelID: string, removed: boolean) {
+  return graphqlRequest(SET_CHANNEL_MANUALLY_REMOVED_MUTATION, { id: channelID, removed });
 }
 
 export type ProviderQuotaReset = {
@@ -874,11 +887,10 @@ export type ProviderQuotaChannel = {
   // (e.g. the same ZenMux management key). Undefined means the channel has its
   // own quota account.
   accountKey?: string;
-  // Names of the channels sharing this account, only set on the representative
-  // entry built by the quota popover grouping.
-  sharedAccountNames?: string[];
   // Quota routing mode declared on the channel settings; INHERIT defers to the global default.
   quotaRoutingMode: ChannelQuotaRoutingMode;
+  // Operator-driven, on-demand exclusion from routing (pause toggle in the quota popover).
+  routingPaused: boolean;
   quotaStatus: {
     status: 'available' | 'warning' | 'exhausted' | 'unknown';
     nextResetAt: string | null;
@@ -1049,6 +1061,7 @@ type QueryChannelNode = {
   name: string;
   type: string;
   orderingWeight: number;
+  routingPaused: boolean;
   settings: { quotaRoutingMode: ChannelQuotaRoutingMode } | null;
   disabledAPIKeys: Array<{ key: string; expiresAt: string | null; quotaDisabled: boolean }> | null;
   providerQuotaStatus: ProviderQuotaStatusNode | null;
@@ -1173,6 +1186,7 @@ function parseChannelNodeBase(node: QueryChannelNodeWithQuota): ProviderQuotaCha
     name: node.name,
     orderingWeight: node.orderingWeight,
     quotaRoutingMode: node.settings?.quotaRoutingMode ?? 'INHERIT',
+    routingPaused: node.routingPaused,
     accountKey: optionalString(quotaStatus.accountKey),
     quotaStatus: {
       status: quotaStatus.status,
