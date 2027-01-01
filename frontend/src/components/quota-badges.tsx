@@ -1502,6 +1502,7 @@ function QuotaRow({
         {canWrite && <QuotaPauseButton channel={channel} />}
       </div>
       <div className='-mt-2 flex flex-wrap items-center gap-1.5'>
+        {channel.disabled && <Badge variant='outline'>{t(channel.quotaDisabled ? 'quota.label.quota_disabled' : 'quota.label.account_disabled')}</Badge>}
         <Badge
           variant={status === 'exhausted' ? 'destructive' : 'outline'}
           className={status === 'available' ? BADGE_COLOR_CLASSES.green : status === 'warning' ? BADGE_COLOR_CLASSES.amber : ''}

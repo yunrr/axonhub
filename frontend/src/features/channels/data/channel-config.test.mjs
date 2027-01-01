@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import i18n from 'i18next';
+import { loadChannelSchema } from './load-channel-schema.mjs';
 
 const dataDir = import.meta.dirname;
 const srcRoot = join(dataDir, '..', '..', '..');
@@ -181,6 +183,66 @@ test('channel creation permits empty regular API keys', () => {
     /data\.type === 'github_copilot'[\s\S]*copilotCredentialsRequired/,
     'Copilot OAuth credentials should remain required'
   );
+});
+
+const consoleTypes = ['opencode', 'opencode_responses', 'opencode_anthropic'];
+const channelInput = {
+  name: 'Console',
+  baseURL: 'https://example.com',
+  supportedModels: ['model'],
+  defaultTestModel: 'model',
+};
+const apiKeyRequired = 'channels.dialogs.fields.apiKey.mustKeepOneEnabled';
+
+for (const locale of ['en', 'zh-CN']) {
+  test(`OpenCode Console create and duplicate require a usable key (${locale})`, async () => {
+    const { createChannelInputSchema } = await loadChannelSchema();
+    const messages = parseLocale(locale);
+    await i18n.init({ lng: locale, resources: { [locale]: { translation: messages } } });
+
+    for (const type of consoleTypes) {
+      for (const credentials of [{}, { apiKeys: [] }, { apiKeys: [''] }, { apiKey: '  ', apiKeys: [' \t'] }]) {
+        const result = createChannelInputSchema.safeParse({ ...channelInput, type, credentials });
+        assert.equal(result.success, false, type);
+        assert.deepEqual(result.error.issues.map(({ path, message }) => ({ path, message })), [
+          { path: ['credentials', 'apiKeys'], message: messages[apiKeyRequired] },
+        ]);
+      }
+      for (const credentials of [{ apiKeys: ['', ' usable-key '] }, { apiKey: 'legacy-key' }]) {
+        assert.equal(createChannelInputSchema.safeParse({ ...channelInput, type, credentials }).success, true, type);
+      }
+    }
+  });
+
+  test(`OpenCode Console bulk import requires a usable key (${locale})`, async () => {
+    const { bulkImportChannelItemSchema } = await loadChannelSchema();
+    const messages = parseLocale(locale);
+    await i18n.init({ lng: locale, resources: { [locale]: { translation: messages } } });
+
+    for (const type of consoleTypes) {
+      for (const apiKey of ['', ' \t']) {
+        const result = bulkImportChannelItemSchema.safeParse({ ...channelInput, type, apiKey });
+        assert.equal(result.success, false, type);
+        assert.deepEqual(result.error.issues.map(({ path, message }) => ({ path, message })), [
+          { path: ['apiKey'], message: messages[apiKeyRequired] },
+        ]);
+      }
+      assert.equal(bulkImportChannelItemSchema.safeParse({ ...channelInput, type }).success, false, type);
+      assert.equal(bulkImportChannelItemSchema.safeParse({ ...channelInput, type, apiKey: 'usable-key' }).success, true, type);
+    }
+  });
+}
+
+test('the OpenCode Console key requirement preserves keyless channels and omitted edit credentials', async () => {
+  const { bulkImportChannelItemSchema, createChannelInputSchema, updateChannelInputSchema } = await loadChannelSchema();
+
+  for (const type of ['openai', 'opencode_go', 'opencode_go_anthropic']) {
+    assert.equal(createChannelInputSchema.safeParse({ ...channelInput, type, credentials: { apiKeys: [] } }).success, true, type);
+    assert.equal(bulkImportChannelItemSchema.safeParse({ ...channelInput, type, apiKey: '' }).success, true, type);
+  }
+  for (const type of consoleTypes) {
+    assert.equal(updateChannelInputSchema.safeParse({ type, name: 'Renamed Console' }).success, true, type);
+  }
 });
 
 test('xAI subscription is exposed as an OAuth Responses channel', () => {

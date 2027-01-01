@@ -2149,7 +2149,7 @@ export function ChannelsActionDialog({
     const generation = ++catalogGeneration.current;
     try {
       const openCodeEdit = isEdit && currentRow && PROVIDER_CONFIGS.opencode.channelTypes.includes(channelType);
-      const sameOpenCodeEndpoint = openCodeEdit && currentRow.type === channelType && currentRow.baseURL === baseURL;
+      const sameOpenCodeEndpoint = openCodeEdit && currentRow?.type === channelType && currentRow.baseURL === baseURL;
       const useSavedOpenCodeKey = sameOpenCodeEndpoint && !dirtyCredentials?.apiKeys && !dirtyCredentials?.apiKey && !dirtyCredentials?.oauths;
       const useDraftOpenCodeKey = openCodeEdit && !useSavedOpenCodeKey;
       let draftApiKeys = apiKeys;

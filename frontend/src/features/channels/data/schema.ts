@@ -1,3 +1,4 @@
+import i18n from 'i18next';
 import { z } from 'zod';
 import { pageInfoSchema } from '@/gql/pagination';
 import { vertexServiceAccountCredentialSchema, vertexServiceAccountShapeSchema } from './vertex-service-account';
@@ -906,6 +907,15 @@ function validateVertexCredentials(
   });
 }
 
+function isOpenCodeConsoleChannel(type: ChannelType): boolean {
+  return type === 'opencode' || type === 'opencode_responses' || type === 'opencode_anthropic';
+}
+
+function openCodeConsoleAPIKeyRequiredMessage(): string {
+  const defaultValue = 'At least one enabled key is required';
+  return i18n.t('channels.dialogs.fields.apiKey.mustKeepOneEnabled', { defaultValue }) ?? defaultValue;
+}
+
 // Create Channel Input
 
 // A saved base URL must not keep template placeholders such as <account_id>:
@@ -974,8 +984,15 @@ export const createChannelInputSchema = z
       });
     }
 
-    // Keyless channels are allowed: an unauthenticated upstream can still be
-    // created, tested and used for model discovery.
+    // OpenCode Console requires a key at runtime. Other relays may run without authentication.
+    if (isOpenCodeConsoleChannel(data.type) && !hasApiKey && !hasApiKeys) {
+      ctx.addIssue({
+        code: 'custom',
+        message: openCodeConsoleAPIKeyRequiredMessage(),
+        path: ['credentials', 'apiKeys'],
+      });
+    }
+
     // For OAuth types, validate the OAuth JSON format if apiKey is provided
     if (isOAuthType && hasApiKey) {
       validateOAuthCredentials(data.type, data.credentials.apiKey, ctx);
@@ -1155,10 +1172,13 @@ export const bulkImportChannelItemSchema = z.object({
   type: channelTypeSchema,
   name: z.string().min(1, 'Name is required'),
   baseURL: channelBaseURLSchema,
-  // Optional: the row may target an upstream that needs no authentication.
+  // May be empty for upstreams that need no authentication.
   apiKey: z.string(),
   supportedModels: z.array(z.string()).min(1, 'At least one supported model is required'),
   defaultTestModel: z.string().min(1, 'Please select a default test model'),
+}).refine(({ type, apiKey }) => !isOpenCodeConsoleChannel(type) || apiKey.trim().length > 0, {
+  path: ['apiKey'],
+  error: openCodeConsoleAPIKeyRequiredMessage,
 });
 export type BulkImportChannelItem = z.infer<typeof bulkImportChannelItemSchema>;
 

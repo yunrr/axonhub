@@ -102,7 +102,7 @@ async function harness(ids, type = 'codex') {
   bindings.ClaudeResetCredits = claude.ClaudeResetCredits;
   const rows = await loadProduction('./quota-badges.tsx', bindings, '\nexport { QuotaRow };');
   return { channel, calls, notices, invalidations,
-    render(row = channel, isSubscription = false) { states = rowStates; cursor = 0; return rows.QuotaRow({ channel: row, effectiveMode: null, isSubscription }); },
+    render(row = channel, isSubscription = false, canWrite = false) { states = rowStates; cursor = 0; return rows.QuotaRow({ channel: row, effectiveMode: null, isSubscription, canWrite }); },
     renderCredits(row = channel, isSubscription = false) {
       const component = elements(this.render(row, isSubscription), (el) => el.type === claude.ClaudeResetCredits)[0];
       if (!component) return undefined;
@@ -142,6 +142,31 @@ test('subscription component mounts rows only after expansion and preserves nati
   assert.deepEqual(mounted, ['first', 'second']);
   assert.equal(elements(tree, el => el.type === 'button')[0].props['aria-expanded'], true);
   assert.equal(h.renderSubscriptions({ ...props, subscriptions: [] }), null);
+});
+
+test('subscription rows show the disable reason alongside quota status without channel pause controls', async () => {
+  const h = await harness(['first']);
+  const [subscription] = h.channel.subscriptions;
+  const disableLabels = ['quota.label.quota_disabled', 'quota.label.account_disabled'];
+  for (const [disabled, quotaDisabled, expectedLabel] of [
+    [true, true, disableLabels[0]],
+    [true, false, disableLabels[1]],
+    [false, false, undefined],
+  ]) {
+    const tree = h.render({ ...subscription, disabled, quotaDisabled, routingPaused: true }, true);
+    const labels = elements(tree, (el) => typeof el.props.children === 'string').map((el) => el.props.children);
+    assert.ok(labels.includes('quota.status.warning'));
+    assert.ok(!labels.includes('quota.status.paused'));
+    assert.equal(elements(tree, (el) => el.type.name === 'QuotaPauseButton').length, 0);
+    assert.deepEqual(labels.filter((label) => disableLabels.includes(label)), expectedLabel ? [expectedLabel] : []);
+  }
+
+  const channel = { ...h.channel, routingPaused: true };
+  for (const canWrite of [false, true]) {
+    const tree = h.render(channel, false, canWrite);
+    assert.equal(elements(tree, (el) => el.props.children === 'quota.status.paused').length, 1);
+    assert.equal(elements(tree, (el) => el.type.name === 'QuotaPauseButton').length, canWrite ? 1 : 0);
+  }
 });
 
 test('unknown reset account sends no mutation and failed requests retry once with one toast per outcome', async () => {
